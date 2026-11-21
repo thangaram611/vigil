@@ -2,7 +2,8 @@
 use std::path::{Path, PathBuf};
 use vigil::daemon::refresh;
 
-use super::{die, load_config_or_exit};
+use super::menubar::{State, View, headline};
+use super::{die, load_config_or_exit, now_unix};
 
 pub fn run() -> ! {
     let cfg = load_config_or_exit();
@@ -17,26 +18,18 @@ pub fn run() -> ! {
         &allowed,
     ) {
         Ok(tick) => {
-            let state = if tick.engaged { "Holding" } else { "Released" };
-            anstream::println!(
-                "{state} — {} ({} working, {} waiting, {} idle, {} unknown; uncertain demand {})",
-                tick.policy_reason(),
-                tick.working
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "unknown".into()),
-                tick.waiting
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "unknown".into()),
-                tick.idle
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "unknown".into()),
-                tick.unknown
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "unknown".into()),
-                tick.uncertain
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "unknown".into())
-            );
+            // The same words as the menu and `vigil status`.
+            let now = now_unix();
+            let view = View {
+                tick: Some(&tick),
+                requested: vigil::mode::read(Path::new(&cfg.mode_file)),
+                now,
+                battery_floor: cfg.battery_floor_pct,
+                exe: "",
+                zone: &chrono::Local,
+            };
+            let (title, details) = headline(&view, State::of(view.tick, now));
+            anstream::println!("{title} — {}", details.join(" · "));
             std::process::exit(0);
         }
         Err(error) => die(&error),

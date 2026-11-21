@@ -26,8 +26,8 @@ pub fn run(requested: Option<Mode>) -> ! {
 
 fn effect(mode: Mode) -> &'static str {
     match mode {
-        Mode::Auto => "holding while agents are active",
-        Mode::On => "holding regardless of agents (thermal and battery guards still apply)",
-        Mode::Off => "never holding",
+        Mode::Auto => "staying awake while agents are working",
+        Mode::On => "always staying awake (heat and a low battery still let it sleep)",
+        Mode::Off => "never keeping the Mac awake",
     }
 }
