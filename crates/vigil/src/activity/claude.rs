@@ -1,4 +1,7 @@
-use super::{model::State, text};
+use super::{
+    model::{State, Subagent},
+    text,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default, Clone)]
@@ -10,10 +13,22 @@ pub struct Child {
     pub finished: bool,
     pub gap: bool,
     pub ambiguous_invocation: bool,
+    pub kind: String,
+    pub description: String,
+}
+/// An `Agent` call as the main thread made it.
+#[derive(Default, Clone)]
+struct Call {
+    birth: i64,
+    kind: String,
+    description: String,
 }
 #[derive(Default, Clone)]
 pub struct Claude {
     pub children: BTreeMap<String, Child>,
+    /// `Agent` calls the main thread is still waiting on, by tool-use id. A
+    /// foreground subagent has no lifecycle beyond its call and the result.
+    foreground: BTreeMap<String, Call>,
     seen: BTreeSet<(String, String)>,
     pub gap: bool,
 }
@@ -87,6 +102,11 @@ impl Claude {
                     child.birth = child.birth.max(super::timestamp(v));
                 }
                 _ => {
+                    let call = self.foreground.get(tool).cloned().unwrap_or_default();
+                    let description = match call.description.as_str() {
+                        "" => text(result, "description").to_owned(),
+                        asked => asked.to_owned(),
+                    };
                     self.children.insert(
                         agent.to_owned(),
                         Child {
@@ -95,6 +115,8 @@ impl Claude {
                             generation: true,
                             gap: ambiguous_run,
                             ambiguous_invocation: ambiguous_run,
+                            kind: call.kind,
+                            description,
                             ..Default::default()
                         },
                     );
@@ -103,6 +125,26 @@ impl Claude {
         }
         let agent = text(v, "agentId");
         if agent.is_empty() {
+            // A background launch answers its call at once and lives on as a
+            // child above; a foreground one runs until the call's result.
+            for c in v["message"]["content"].as_array().into_iter().flatten() {
+                match text(c, "type") {
+                    "tool_use" if ["Agent", "Task"].contains(&text(c, "name")) => {
+                        self.foreground.insert(
+                            text(c, "id").to_owned(),
+                            Call {
+                                birth: super::timestamp(v),
+                                kind: text(&c["input"], "subagent_type").to_owned(),
+                                description: text(&c["input"], "description").to_owned(),
+                            },
+                        );
+                    }
+                    "tool_result" => {
+                        self.foreground.remove(text(c, "tool_use_id"));
+                    }
+                    _ => {}
+                }
+            }
             return;
         }
         let Some(child) = self.children.get_mut(agent) else {
@@ -203,6 +245,32 @@ impl Claude {
         self.children
             .values()
             .any(|c| !c.finished && (c.generation || !c.calls.is_empty() || c.gap))
+    }
+    /// Subagents started since `start` and still running, oldest first, for
+    /// display: a call left open by a crash would otherwise show for ever.
+    pub fn subagents(&self, start: i64) -> Vec<Subagent> {
+        let background = self
+            .children
+            .values()
+            .filter(|c| !c.finished && (c.generation || !c.calls.is_empty() || c.gap))
+            .map(|c| (c.birth, &c.tool, &c.kind, &c.description));
+        let foreground = self
+            .foreground
+            .iter()
+            .map(|(call, c)| (c.birth, call, &c.kind, &c.description));
+        let mut running: Vec<_> = background
+            .chain(foreground)
+            .filter(|(birth, ..)| *birth >= start)
+            .collect();
+        running.sort();
+        running
+            .into_iter()
+            .map(|(_, call, kind, description)| Subagent {
+                call: call.clone(),
+                kind: kind.clone(),
+                description: description.clone(),
+            })
+            .collect()
     }
 }
 /// Both live-job wake signals must describe the same self-paced chain.

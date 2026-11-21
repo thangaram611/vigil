@@ -219,10 +219,13 @@ pub fn run(args: Vec<OsString>) -> ! {
         Some(dir) => {
             let snapshot = format!("{}/bin/vigil", cfg.install_dir);
             match vigil::swiftbar::install(&dir, &snapshot) {
-                Ok(plugin) => pb.detail(
-                    &format!("plugin: {}", plugin.display()),
-                    &format!("     plugin: {}", plugin.display()),
-                ),
+                Ok(plugin) => {
+                    vigil::swiftbar::refresh();
+                    pb.detail(
+                        &format!("plugin: {}", plugin.display()),
+                        &format!("     plugin: {}", plugin.display()),
+                    )
+                }
                 Err(e) => die(&format!("could not write the SwiftBar plugin: {e}")),
             }
             pb.done("menu bar plugin installed");

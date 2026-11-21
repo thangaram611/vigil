@@ -343,22 +343,33 @@ fn status_text_blocks_and_hint() {
     assert_eq!(code, 0);
     assert!(out.starts_with("vigil status\n"));
     for needle in [
-        "  service",
-        "    launchd:      no",
-        "    scan:          not running",
-        "    root helper:   not loaded",
-        "  activity",
-        "    sessions:      0 working / 0 waiting / 0 idle /",
+        "  Vigil is not running",
+        "  Your Mac sleeps on its usual schedule",
         "  power",
+        // The value is this machine's own sleep setting, not the sandbox's.
+        "    sleep:         ",
         "    thermal:       ok",
         "    battery:       AC 90%",
-        "    assertions:    none",
-        "  detail: use 'vigil status --verbose' for session evidence, provider paths and assertion rows",
+        "  service",
+        "    daemon:        not running",
+        "    root helper:   not loaded",
+        "    keep awake:    while agents are working",
+        "  more: 'vigil status --verbose' shows the evidence behind each line",
     ] {
         assert!(
             out.contains(needle),
             "status text missing: {needle:?}\n{out}"
         );
+    }
+    // The summary speaks plainly; the code's own terms wait for --verbose.
+    for term in [
+        "cached policy",
+        "hold=",
+        "uncertain",
+        "sessions:",
+        "launchd:",
+    ] {
+        assert!(!out.contains(term), "default status says {term:?}\n{out}");
     }
     assert!(
         !out.contains("provider roots:"),
@@ -371,6 +382,18 @@ fn status_verbose_adds_provider_roots_and_assertions() {
     let sbx = Sandbox::new("verbose");
     let (code, out, _err) = run(&["status", "--verbose"], &sbx);
     assert_eq!(code, 0);
+    assert!(out.contains("  Vigil is not running"), "summary first");
+    for needle in [
+        "  evidence: service",
+        "    launchd:      no",
+        "    scan:          not running",
+        "  evidence: a scan made just now",
+        "    sessions:      0 working / 0 waiting / 0 idle /",
+        "  evidence: power",
+        "    assertions:    none",
+    ] {
+        assert!(out.contains(needle), "verbose missing: {needle:?}\n{out}");
+    }
     assert!(out.contains("  provider roots:"));
     assert!(
         out.contains("exists=yes state=none") || out.contains("exists=yes state=unknown"),

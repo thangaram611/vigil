@@ -14,7 +14,7 @@ cargo test
 cargo test --features helper-test-seam   # only when touching the root-helper boundary
 ```
 
-The LaunchAgent runs the install snapshot in `~/Library/Application Support/vigil/bin/`, not the dev build. After a code change, `vigil reload` — then check `vigil doctor`.
+The LaunchAgent runs the install snapshot in `~/Library/Application Support/vigil/bin/`, not the dev build. After a code change, `vigil reload` — then check `vigil doctor`. `reload` also restarts the menu-bar stream.
 
 ## Invariants
 
@@ -23,6 +23,8 @@ The LaunchAgent runs the install snapshot in `~/Library/Application Support/vigi
 - **Thermal and battery guards outrank everything**, including `vigil mode on`.
 - **The closed-lid follow-ups are load-bearing** (`power/lid.rs`): `sleepnow` after a release, `displaysleepnow` when the lid closes under a hold. macOS does neither by itself; the measurements are in [`docs/apple-silicon-lid-closed.md`](./docs/apple-silicon-lid-closed.md). Do not remove them as "redundant".
 - **`status` and `doctor` are read-only.** They never write, refresh, or GC state.
+- **The menu-bar stream must not exit by itself.** SwiftBar starts a streamable plugin once and restarts it only on a refresh, so a stream that ends leaves the last menu frozen. Never change a plugin's type under the same file name: SwiftBar keeps the old schedule and starts a new never-ending stream on every run.
+- **A companion job needs both halves.** A live execution record and a live runtime under a live bridge. A record alone can be left `running` by a crash, and a process alone is not a job.
 - **Tests that spawn CPU-burning or long-lived children use `BoundedCpuHog`** ([`docs/testing.md`](./docs/testing.md)).
 
 ## Workflow

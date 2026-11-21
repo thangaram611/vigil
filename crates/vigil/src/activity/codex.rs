@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default, Clone)]
 pub struct Codex {
     pub id: String,
+    pub cwd: String,
     pub parent: Option<String>,
     pub turns: BTreeMap<String, i64>,
     calls: BTreeMap<String, String>,
@@ -17,6 +18,7 @@ impl Codex {
         match (text(v, "type"), text(p, "type")) {
             ("session_meta", _) => {
                 self.id = text(p, "id").to_owned();
+                self.cwd = text(p, "cwd").to_owned();
                 let parent = p["parent_thread_id"].as_str().or_else(|| {
                     p["source"]["subagent"]["thread_spawn"]["parent_thread_id"].as_str()
                 });

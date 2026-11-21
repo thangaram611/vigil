@@ -4,6 +4,35 @@ Vigil is a personal macOS tool: there are no version tags or releases, and none
 are planned. Everything below is history at a high level. Per-commit detail
 lives in `git log`; scope lives in [`ROADMAP.md`](./ROADMAP.md).
 
+## Companion jobs and a plain menu — 2026-11-21
+
+- **A job delegated through agent-companion is work.** Its execution record,
+  matched to a live runtime its bridge spawned, counts for every companion
+  (Codex, Claude Code, OpenCode, Copilot) and whatever the delegating session is
+  doing. OpenCode jobs were invisible before; Codex and Claude jobs counted only
+  when their own transcripts resolved. The night that prompted this was not a
+  miss: Vigil held through 21 Codex jobs and released at 02:00 for the battery
+  floor (19% on battery).
+- **The menu speaks plainly.** "Staying awake — 3 agents are working · since
+  10:52 PM" replaces hold/session/policy vocabulary. Each agent is a row with
+  its project and what it is doing, and its helpers hang beneath it as a tree:
+  the subagents it is running and the jobs it delegated; a
+  guard says what it is doing and what to do about it ("Battery is low (19%)",
+  "Plug in to keep agents running"). The icon is an eye, open and blinking while
+  the Mac stays awake.
+- **The menu streams.** `vigil menubar --stream` is a SwiftBar streamable
+  plugin: one process instead of a spawn every 5 seconds, following the daemon
+  within a second. `setup` and `reload` restart it. The shim is a new file,
+  `vigil.1d.sh`; installing it removes `vigil.5s.sh`, which SwiftBar would
+  otherwise keep running on its old schedule.
+- **`vigil status` says the same thing as the menu**, from the daemon's last
+  evaluation, so it no longer calls a running job unknown while the daemon holds
+  for it. The code's own terms (hold, cached policy, uncertain demand) moved
+  under `--verbose` as evidence.
+- The tick gains `changed_at`, `on_battery`, `battery_pct` and `sessions`.
+  Session rows carry `project`, `delegated` and `subagents` in status JSON too.
+- The engage log line names every source of the demand (`because=`).
+
 ## Per-session activity — 2026-10-13
 
 - Shared Claude, Codex and Copilot session reducers replace provider-wide

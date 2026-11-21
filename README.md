@@ -56,6 +56,7 @@ There is no shell daemon and no `bin/` or `lib/` shell tree.
 | Codex CLI and the ChatGPT/Codex desktop worker | Sessions associated with validated workers and open rollouts; turn/tool lifecycles and witnessed local commands. Auxiliary servers are excluded. |
 | GitHub Copilot CLI, including `--acp` | Native session/actor events, human waits, child invocations and witnessed local commands. |
 | VS Code + GitHub Copilot Chat | Existing host and semantic content-hash gate in `workspaceStorage/*/chatEditingSessions/*/state.json`. |
+| Jobs delegated through agent-companion | A live execution record that names a live runtime its bridge spawned, whichever companion runs it (Codex, Claude Code, OpenCode, Copilot) and however idle the session that delegated it. |
 
 One session counts once even when it owns several work sources. One host can
 own several sessions. `status` reports working, waiting, idle and unknown
@@ -149,7 +150,31 @@ To wrap an existing alias:
 
 `vigil run` keeps the child in the foreground, removes its wrapper pidfile on exit, and propagates the child exit code. A signal-terminated child returns `128 + signal`; command-not-found returns `127`.
 
-![Vigil status terminal preview](docs/assets/vigil-status.svg)
+`vigil status` answers in the menu's own words, from the daemon's last evaluation, so the two never disagree. `--verbose` adds the evidence behind each line; `--json` is for scripts.
+
+```text
+vigil status
+
+  Staying awake
+  3 agents are working · since 12:41 PM
+
+  agents
+    ● Claude · atlas — working
+        ├ Codex · atlas-api-entry
+        └ Explore · Find the callers
+    ● Claude · vigil — working
+    ◐ Claude · resume — waiting for you
+
+  power
+    sleep:         prevented by Vigil
+    thermal:       ok
+    battery:       AC 80%
+
+  service
+    daemon:        running, checked 6s ago
+    root helper:   loaded
+    keep awake:    while agents are working
+```
 
 ## Manual Mode And Menu Bar
 
@@ -164,23 +189,43 @@ vigil mode auto     # back to agent detection (default)
 
 The mode persists across restarts and takes effect on the daemon's next tick. Thermal pressure and the battery floor still release the hold in every mode — `on` outranks detection, not the safety guards.
 
-The menu-bar item is a [SwiftBar](https://github.com/swiftbar/SwiftBar) plugin: an icon for the current state, the three modes, and **Refresh now**.
+The menu-bar item is a [SwiftBar](https://github.com/swiftbar/SwiftBar) plugin. It says in plain words whether the Mac is staying awake and why, lists each agent with its project and what it is doing, hangs its helpers beneath it (the subagents it runs and the jobs it delegated through agent-companion), shows the power source and where the battery guard steps in, and offers the three modes and **Check again**.
+
+```text
+ Staying awake
+ 3 agents are working · since 10:52 PM
+ ─────────────────────────────────────────
+ ● Claude · atlas — working
+     ├ Codex · atlas-api
+     └ Explore · Find the callers
+ ● Claude · vigil — working
+ ─────────────────────────────────────────
+ On battery · 64% · sleep is allowed below 20%
+ ─────────────────────────────────────────
+ Keep this Mac awake
+ ✓ While agents are working
+   Always
+   Never
+```
 
 ```bash
 brew install --cask swiftbar
 open -a SwiftBar        # pick a plugin folder on first launch
-vigil setup             # writes vigil.5s.sh into that folder
+vigil setup             # writes vigil.1d.sh into that folder
 ```
 
-The plugin is a two-line shim around `vigil menubar`, which reads only the daemon's tick file and the mode file, so its normal refresh does not scan provider transcripts.
+The plugin is a shim around `vigil menubar --stream`, a SwiftBar streamable plugin: one long-lived process that reads only the daemon's tick file and the mode file and prints the menu when it changes, so the menu follows the daemon within a second and never scans provider transcripts. `vigil reload` restarts it.
+
+The icon is an eye: Vigil keeps watch while the Mac stays awake.
 
 | Icon | Meaning |
 | --- | --- |
-| cup, filled | Holding sleep prevention |
-| cup, outline | Idle — the Mac may sleep |
-| thermometer / battery | Hold released by a safety guard |
-| warning triangle | Daemon not running or not ticking |
-| `ON` / `OFF` beside the icon | A manual mode is set |
+| open eye, blinking now and then | Staying awake; the number beside it is the agents working |
+| half-closed eye | Work just finished; sleep is allowed again in a few seconds |
+| moon | Free to sleep |
+| battery / thermometer | A safety guard is letting the Mac sleep |
+| warning triangle | Vigil is not running |
+| `Always` / `Never` beside the icon | A manual mode is set (`Never` shows a struck-through eye) |
 
 ## Command Surface
 
@@ -189,13 +234,13 @@ The plugin is a two-line shim around `vigil menubar`, which reads only the daemo
 | `vigil setup` | Install the user LaunchAgent, root helper, log rotation, install snapshot, and PATH link. |
 | `vigil start` / `vigil stop` | Bootstrap or boot out the LaunchAgent. |
 | `vigil reload` | Rebuild, re-sync install binaries, heal the PATH link, and restart launchd. |
-| `vigil status` | Print fresh activity, cached daemon policy and power evidence. JSON schema version 2. |
+| `vigil status` | Say whether the Mac is staying awake, why, and who is working. `--verbose` adds the evidence; `--json` is schema version 2. |
 | `vigil refresh` | Request and acknowledge one daemon evaluation; consume release grace when automatic demand is zero. |
 | `vigil doctor` | Diagnose installation readiness. |
 | `vigil doctor --power` | Focus on `pmset`, helper, `caffeinate`, and assertion state. |
 | `vigil run <cmd>` | Hold sleep prevention for an explicit foreground command. |
 | `vigil mode [auto\|on\|off]` | Show or set the manual override. |
-| `vigil menubar` | Print the SwiftBar menu. Called by the plugin, not by hand. |
+| `vigil menubar [--stream]` | Print the SwiftBar menu once, or keep printing it as it changes. Called by the plugin, not by hand. |
 | `vigil lock` | Arm the local input-freeze guard. |
 | `vigil lock setup` | Capture or set the ordered unlock chord. |
 | `vigil lock doctor` | Check Input Monitoring, Accessibility, and event-tap readiness. |
@@ -209,7 +254,7 @@ or uncertain demand can keep the hold engaged. Timeout means the outcome is
 unknown. Old tick files expose legacy policy with unknown session counts and
 cannot acknowledge refresh; run `vigil reload` after updating the source.
 
-Immediately after `start`, `reload`, or login, `vigil status` may briefly report `pending first scan` or `expected hold: pending` while launchd has started the daemon but the first tick has not completed.
+Immediately after `start`, `reload`, or login, `vigil status` may briefly report `daemon: starting` while launchd has started the daemon but the first tick has not completed.
 
 ## Configuration
 

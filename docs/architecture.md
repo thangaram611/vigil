@@ -27,6 +27,7 @@ communicate only through a per-uid, file-based IPC queue. A third native binary,
    │  │            app-vscode-copilot-chat                          │
    │  ├─ refcount: one *.pid file per match in state/active/        │
    │  ├─ activity: per-session reducers + uncertain fallback        │
+   │  │     agent-companion jobs from their execution records       │
    │  │     VS Code Copilot Chat content-hash                       │
    │  ├─ thermal: pmset -g therm (CPU_Scheduler_Limit floor)       │
    │  ├─ battery: pmset -g ps (VIGIL_BATTERY_FLOOR_PCT)            │
@@ -92,6 +93,18 @@ fallback uses the configured idle window only for unresolved evidence and
 contributes at most one uncertain demand per provider. A currently owned
 unfinished native lifecycle with ambiguous wait state retains uncertain demand
 until its matching end or ownership invalidation.
+
+A job delegated through agent-companion is its own evidence. The bridge (an MCP
+server child of the host agent) spawns one runtime per job and rewrites
+`<host home>/agent-companion/executions/<id>.json` while it runs. The job is
+working while that record is `starting`, `delivering` or `running` and its
+recorded root process (PID and birth time) is a live child of a live bridge. The
+host session's own state is not consulted, and the runtime need not be an agent
+Vigil reads natively (`opencode serve`). An orphaned runtime or a record left
+`running` by a crash is not work: the bridge is the job's only observer. The
+directory is read only while a bridge has a child, and only records written
+since that child was born. The row carries the job's folder and the agent that
+delegated it, and merges with the runtime's native session when there is one.
 
 Pidfiles retain process/wrapper lifecycle bookkeeping. Wrapper registration uses
 the actual process start from the scanner's identity source. GC drops verified
@@ -204,7 +217,38 @@ It includes daemon PID/start, evaluation sequence, session/host/wrapper counts,
 VS Code and uncertain demand, grace remaining, mode/guard/desired/post-action
 engaged state and an optional refresh token. Legacy ten-field ticks remain
 readable as policy, with unknown session counts and refresh unsupported.
-The menu reads this cache alone and displays its age; it does not scan transcripts.
+Four display keys follow the policy: `changed_at` (when the hold last engaged or
+released), `on_battery`, `battery_pct` and `sessions`. They are written together; a
+version 2 tick without them still reads.
+
+`sessions` is one JSON line: the agents as a tree, each with provider, project,
+state, uncertainty and its helpers. A helper is a subagent the session is
+running or a job it delegated. Subagents are Claude's: unfinished background
+children plus `Agent` calls the main thread still awaits, both since the host
+started, labelled with the type and description of the launching call. A job
+hangs under the session its record names as host; when the subagent that owns
+it resolves (a background child by its id, a foreground one through its
+`subagents/agent-<id>.meta.json`), the job stands in that subagent's place. A
+job whose host session is not a row stays at the top, marked with who delegated
+it. The tree is for reading only: counts and demand stay on the flat sessions.
+
+The menu reads this cache alone; it does not scan transcripts. `vigil menubar
+--stream` is a SwiftBar streamable plugin: it rereads the tick and mode file
+every second and prints a frame only when the menu changes, plus a two-frame
+blink of the title while the eye is open. SwiftBar 2.1.1 starts a streamable
+plugin once, ignores the interval in its file name, does not restart it when it
+exits, and restarts it on `swiftbar://refreshplugin` (measured 2026-11-21). So
+the stream ends only when its pipe closes or SwiftBar is no longer its parent,
+and `setup` and `reload` refresh the plugin after installing. SwiftBar fixes a
+plugin's type when it first sees the file: the earlier standard `vigil.5s.sh`,
+rewritten in place as streamable, was still run every 5 seconds and each run
+never ended. The streamable shim is therefore a new file, `vigil.1d.sh`, and
+installing it removes the old one.
+
+Menu lines name their SF Symbol in the text (`:circle.fill:`) and tint it with
+`sfcolor`; only the title uses `sfimage`. SwiftBar applies `sfcolor` to symbols
+in text alone, and a line it patches in place loses an `sfimage` (2.1.1 on
+macOS 27: the two lines that had changed since the first frame had no icon).
 
 `vigil refresh` serializes callers using a user-only advisory lock, writes an
 atomic request with a unique token and expected daemon identity, validates the
@@ -216,6 +260,14 @@ replaced daemon cannot acknowledge the request. Timeout reports unknown outcome.
 The command never starts an absent daemon or clears genuine work/uncertain demand.
 
 ## status / doctor / debug
+
+`vigil status` leads with the menu's own summary, drawn by the same code from
+the daemon's tick while that is fresh and provably the running daemon's. A scan
+made by `status` itself starts cold: it reads large transcripts within one
+evaluation's budget and has none of the daemon's witnessed ownership, so it can
+call unknown what the daemon knows is working. That scan is the summary only
+when Vigil is down, labelled as such, and is otherwise shown under `--verbose`
+as evidence.
 
 Diagnostics use the same collector/reducers and read the cached VS Code gate,
 without creating files, GC, provider list commands or helper requests. Status

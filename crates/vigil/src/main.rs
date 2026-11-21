@@ -77,7 +77,11 @@ enum Command {
         mode: Option<vigil::mode::Mode>,
     },
     /// Print the SwiftBar menu (called by the menu-bar plugin)
-    Menubar,
+    Menubar {
+        /// Keep printing the menu as it changes (a SwiftBar streamable plugin).
+        #[arg(long)]
+        stream: bool,
+    },
     /// Reevaluate activity now and consume release grace
     Refresh,
     /// Re-sync daemon + libs into install dir, restart launchd
@@ -264,7 +268,7 @@ fn dispatch(command: Command) -> ! {
         Command::Log { args } => commands::log::run(args),
         Command::Run { args } => commands::run::run(args),
         Command::Mode { mode } => commands::mode::run(mode),
-        Command::Menubar => commands::menubar::run(),
+        Command::Menubar { stream } => commands::menubar::run(stream),
         Command::Refresh => commands::refresh::run(),
         Command::Reload { args } => commands::reload::run(args),
         Command::Lock { args } => commands::lock::run(args),

@@ -2,7 +2,8 @@
 //! launchd (§4.3, §2.2.4).
 //!
 //! `cmd_sync_install` → re-render the plist if present → `stop` (bootout +
-//! 50×100ms poll) → `start` (bootstrap + enable + bounded wait) → done.
+//! 50×100ms poll) → `start` (bootstrap + enable + bounded wait) → restart an
+//! installed menu-bar plugin → done.
 //!
 //! NEVER `kickstart -k`: kickstart restarts the process but launchd keeps the
 //! CACHED plist, so plist changes never take effect. reload MUST re-read the
@@ -138,6 +139,25 @@ pub fn run(args: Vec<OsString>) -> ! {
         }
     }
     pb.done("started");
+
+    // 5. The menu-bar stream is a long-lived process still running the binary
+    //    it started with. Rewrite an installed shim and have SwiftBar restart it.
+    let snapshot = format!("{}/bin/vigil", cfg.install_dir);
+    let plugin = vigil::swiftbar::plugin_dir()
+        .filter(|dir| vigil::swiftbar::installed(dir))
+        .map(|dir| vigil::swiftbar::install(&dir, &snapshot));
+    if let Some(installed) = &plugin {
+        ui.rail_space();
+        let pb = ui.step(
+            "restarting menu bar plugin",
+            "  5. restarting menu bar plugin",
+        );
+        match installed {
+            Ok(_) => vigil::swiftbar::refresh(),
+            Err(e) => die(&format!("could not write the SwiftBar plugin: {e}")),
+        }
+        pb.done("menu bar plugin restarted");
+    }
 
     // What-changed summary (§4.3 UX). Interactive: rail bottom + dim details;
     // non-interactive: the verbatim plain completion lines.

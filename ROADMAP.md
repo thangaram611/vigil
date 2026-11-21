@@ -17,6 +17,7 @@ That was decided on 2026-09-20. The category is covered — [`adrafinil`](https:
 | **6. Manual mode + menu bar** | `vigil mode auto\|on\|off` overrides agent detection; thermal and battery guards still win. A SwiftBar plugin shows state and switches mode from the menu bar. |
 | **7. Clamshell test + closed-lid fixes** | Measured on the M5 Pro: `disablesleep` beats the lid sensor on battery. Found and fixed two closed-lid defects — sleep after a release, lock under a hold. [`docs/apple-silicon-lid-closed.md`](./docs/apple-silicon-lid-closed.md). |
 | **8. Per-session activity** | Shared native session reducers and process ownership, explicit unknown/uncertain demand, 30-second release grace, acknowledged refresh, schema 2 status/tick, and read-only diagnostics. Coverage limits remain below. |
+| **9. Companion jobs + plain menu** | A job delegated through agent-companion counts as work from its execution record, for every companion and an idle host. The menu says in plain words what is happening and why, lists agents by project, and streams: an eye that is open, and blinks, while the Mac stays awake. |
 
 ## Dropped
 
@@ -29,10 +30,9 @@ That was decided on 2026-09-20. The category is covered — [`adrafinil`](https:
 
 - **Activity coverage extensions.** Disk-only Codex approval waits, cold detached-process ownership, Claude Desktop and unmeasured remote/restart paths remain unknown rather than exact coverage. The implementation does not add private provider APIs, hooks or another daemon. Evidence and limits: [`future/phase-8-per-session-activity.md`](./future/phase-8-per-session-activity.md) and [`docs/fixtures/phase-8/README.md`](./docs/fixtures/phase-8/README.md).
 - **New agent surfaces** — only when one is installed here and can be verified live. Sketch: [`future/phase-N-agent-surface-refresh.md`](./future/phase-N-agent-surface-refresh.md).
-- **Stuck-hold follow-ups (2026-11-19).** `b0f85cd` stopped counting the agent-companion bridge, `codex-code-mode-host` and Claude's `ugrep` as work. Still open:
-  - Confirm a `release — no demand` once every session is idle. Right after the fix, a "cold orphan" Claude session still gave 1 uncertain demand.
+- **Stuck-hold follow-ups (2026-11-19).** `b0f85cd` stopped counting the agent-companion bridge, `codex-code-mode-host` and Claude's `ugrep` as work. Confirmed since: the log has `release — no demand` throughout 2026-11-20. Still open:
   - Any other long-lived MCP server child of a session would still count as work; only the bridge is excluded by name.
-  - A running agent-companion job counts only sometimes while its host session is idle: `codex app-server` can, `claude -p` needs a native registration, and `opencode serve` only as a tied descendant. A closed Mac can sleep mid-job.
+  - A hold of about 5½ minutes (idle window plus grace) with every provider idle follows many wakes, dark wakes at night included: five on 2026-11-20 between 01:12 and 07:37, on battery. Nothing in the provider homes was last written in those windows, so the cause is not known. The engage line now names it (`because=uncertain:claude`); read the next one before changing anything.
   - There is no "retrying" state. A session waiting out an outage under the retry watchdog counts as working, holding the Mac for up to the retry window (about 6 h with `CLAUDE_CODE_MAX_RETRIES=600`), bounded by the battery and thermal guards. That is deliberate for now: work resumes on any network.
   - Proposal, not adopted: after the fix, log the detector against vendor sleep assertions for two weeks, and retire the detector if they agree.
 - **Conflict detection** against other sleep holders. Sketch: [`future/phase-N-conflict-detection.md`](./future/phase-N-conflict-detection.md).

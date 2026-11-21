@@ -41,13 +41,15 @@ fn now_unix() -> i64 {
     chrono::Local::now().timestamp()
 }
 
-/// The four per-tick activity flags, computed once per tick.
-#[derive(Debug, Clone, Copy, Default)]
+/// The four per-tick activity flags, computed once per tick, and every source
+/// of the demand by name.
+#[derive(Debug, Clone, Default)]
 pub struct ActivityFlags {
     pub claude: bool,
     pub codex: bool,
     pub copilot: bool,
     pub vscode: bool,
+    pub because: String,
 }
 
 /// The desired-hold predicate: hold iff there is demand AND no thermal cut AND
@@ -83,8 +85,9 @@ pub fn act(
             let xs = if flags.codex { "active" } else { "idle" };
             let ps = if flags.copilot { "active" } else { "idle" };
             let vs = if flags.vscode { "active" } else { "idle" };
+            let because = &flags.because;
             tracing::info!(
-                "engage — demand={demand} thermal=ok battery=ok claude={cs} codex={xs} copilot={ps} vscode_copilot_chat={vs}"
+                "engage — demand={demand} thermal=ok battery=ok claude={cs} codex={xs} copilot={ps} vscode_copilot_chat={vs} because={because}"
             );
             // engaged := true ONLY if the helper engage succeeds (bash:
             // `if vigil_pmset_engage; then DAEMON_ENGAGED=1; fi`).
@@ -190,6 +193,8 @@ pub struct Daemon {
     mode: Mode,
     /// A hold was engaged under a closed lid last tick (see [`lid::follow_up`]).
     held_closed: bool,
+    /// When the hold last engaged or released, for the menu's "since".
+    changed_at: Option<i64>,
     /// The lock-dir guard (held for the daemon's whole life).
     lock: DaemonLock,
     /// Set by the INT/TERM signal handler; checked at the loop top + during sleep.
@@ -282,11 +287,12 @@ impl Daemon {
         self.gc(now_gc);
         // 3. per-agent activity (computed once/tick).
         let activity = self.activity(now_gc);
-        let flags = ActivityFlags {
+        let mut flags = ActivityFlags {
             claude: activity.provider_state(Agent::Claude) == "working",
             codex: activity.provider_state(Agent::Codex) == "working",
             copilot: activity.provider_state(Agent::Copilot) == "working",
             vscode: activity.vscode,
+            because: String::new(),
         };
         let count = activity.demand();
         // 4b. the manual mode turns the count into the hold demand.
@@ -331,8 +337,15 @@ impl Daemon {
         // 6. decide.
         let desired = desired_hold(demand, cut_thermal, cut_battery, cooling);
         // 7. act. The battery summary reuses the already-read raw (no second read).
-        let battery_summary =
-            battery::battery_summary(&battery::parse_ps(&battery_raw), self.cfg.battery_floor_pct);
+        let battery = battery::parse_ps(&battery_raw);
+        let battery_summary = battery::battery_summary(&battery, self.cfg.battery_floor_pct);
+        let mut because = activity.demand_sources();
+        if mode == Mode::On {
+            because.push("manual-on".into());
+        } else if because.is_empty() && grace.automatic_hold {
+            because.push("grace".into());
+        }
+        flags.because = because.join(",");
         let was_engaged = self.engaged;
         self.engaged = act(
             self.power.as_mut(),
@@ -353,6 +366,9 @@ impl Daemon {
             self.engaged,
             self.held_closed,
         );
+        if self.engaged != was_engaged {
+            self.changed_at = Some(now);
+        }
         // 8. write tick (POST-action engaged).
         self.evaluation_sequence += 1;
         if let Some(request) = request {
@@ -382,6 +398,14 @@ impl Daemon {
             battery_cut: cut_battery,
             cooling,
             mode,
+            changed_at: self.changed_at,
+            on_battery: match battery.ac {
+                battery::AcState::Battery => Some(true),
+                battery::AcState::Ac => Some(false),
+                battery::AcState::Unknown => None,
+            },
+            battery_pct: battery.pct,
+            sessions: activity.rows(),
         };
         if let Err(e) = tick::write_tick(Path::new(&self.cfg.daemon_tick_file), &snap) {
             tracing::warn!("write tick file: {e}");
@@ -556,6 +580,7 @@ pub fn run() -> ! {
         cooldown_until: 0,
         mode: Mode::Auto,
         held_closed: false,
+        changed_at: None,
         lock,
         shutdown,
         cfg,

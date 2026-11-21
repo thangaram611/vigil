@@ -1,7 +1,8 @@
 //! Read-only collection shared by daemon, recovery, status and debug.
 use super::{
-    claude, codex, copilot, jsonl,
+    claude, codex, companion, copilot, jsonl,
     model::*,
+    project,
     scan::{self, Agent},
     text,
 };
@@ -84,6 +85,9 @@ fn provider(r: &ProcRecord) -> Option<Agent> {
     }
 }
 fn native_json(path: &Path) -> Option<Value> {
+    native_json_bounded(path, 1024 * 1024)
+}
+pub(super) fn native_json_bounded(path: &Path, limit: u64) -> Option<Value> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::File::options()
@@ -92,17 +96,17 @@ fn native_json(path: &Path) -> Option<Value> {
         .open(path)
         .ok()?;
     let m = file.metadata().ok()?;
-    if !m.is_file() || m.len() > 1024 * 1024 {
+    if !m.is_file() || m.len() > limit {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(1024 * 1024 + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > 1024 * 1024 {
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > limit {
         return None;
     }
     serde_json::from_slice(&bytes).ok()
 }
-fn safe_id(s: &str) -> bool {
+pub(super) fn safe_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() < 200
         && s.bytes()
@@ -115,7 +119,11 @@ fn owned_path(path: &Path, root: &Path) -> bool {
     canonical(path).starts_with(canonical(root))
 }
 fn proc_start(v: &Value) -> Option<i64> {
-    chrono::NaiveDateTime::parse_from_str(text(v, "procStart"), "%a %b %e %H:%M:%S %Y")
+    ps_start(text(v, "procStart"))
+}
+/// A process birth as `ps -o lstart` prints it under `TZ=UTC`.
+pub(super) fn ps_start(lstart: &str) -> Option<i64> {
+    chrono::NaiveDateTime::parse_from_str(lstart, "%a %b %e %H:%M:%S %Y")
         .ok()
         .map(|t| t.and_utc().timestamp())
 }
@@ -301,6 +309,7 @@ impl ActivityCollector {
         let mut observed_paths = BTreeSet::new();
         let mut unidentified_providers = BTreeSet::new();
         let mut host_sessions: BTreeMap<u32, Vec<(Agent, String)>> = BTreeMap::new();
+        let mut claude_transcripts: BTreeMap<String, PathBuf> = BTreeMap::new();
         for host in &hosts {
             let mut budget = host_budget;
             let mut association_unavailable = false;
@@ -416,6 +425,7 @@ impl ActivityCollector {
                 snap.transcript_bytes += bytes;
                 if agent == Agent::Claude {
                     if let Some(v) = native.as_ref() {
+                        claude_transcripts.insert(text(v, "sessionId").to_owned(), path.clone());
                         self.claude_session(
                             &mut snap,
                             root,
@@ -431,17 +441,18 @@ impl ActivityCollector {
                     }
                     continue;
                 }
-                let (id, owned_state, unfinished) = match agent {
+                let (id, owned_state, unfinished, cwd) = match agent {
                     Agent::Codex => {
                         let (state, work) = h.codex.owned_state(host.start_time);
-                        (h.codex.id.clone(), state, work)
+                        (h.codex.id.clone(), state, work, h.codex.cwd.as_str())
                     }
                     Agent::Copilot => {
                         let (state, work) = h.copilot.owned_state(host.start_time);
-                        (h.copilot.id.clone(), state, work)
+                        (h.copilot.id.clone(), state, work, "")
                     }
                     _ => unreachable!(),
                 };
+                let project = project(cwd);
                 let mut state = owned_state;
                 if !safe_id(&id) {
                     if scan::recent_file(&path, cfg.idle_after_sec, now) {
@@ -503,6 +514,9 @@ impl ActivityCollector {
                         && (owned_state == State::Unknown
                             || h.incomplete()
                             || association_unavailable),
+                    project,
+                    delegated: None,
+                    subagents: Vec::new(),
                 });
             }
             if agent == Agent::Claude
@@ -626,6 +640,9 @@ impl ActivityCollector {
                                 reason: "cold orphan lacks validated ownership witness".into(),
                                 foreground_wait: None,
                                 uncertain_demand: false,
+                                project: None,
+                                delegated: None,
+                                subagents: Vec::new(),
                             });
                         }
                     }
@@ -715,6 +732,58 @@ impl ActivityCollector {
                     .find(|s| s.id == *id && s.provider == agent.token())
                     .and_then(|s| s.foreground_wait.clone()),
                 uncertain_demand: unavailable,
+                project: None,
+                delegated: None,
+                subagents: Vec::new(),
+            });
+        }
+        let bridges: BTreeSet<u32> = records
+            .iter()
+            .filter(|r| {
+                r.same_user
+                    && !r.zombie
+                    && crate::procscan::detect::process_name(&r.exe, &r.cmdline) == "node"
+                    && companion_bridge(scanner.argv(r.pid))
+            })
+            .map(|r| r.pid)
+            .collect();
+        let homes = [Path::new(&cfg.claude_home), Path::new(&cfg.codex_home)];
+        for job in companion::jobs(records, &bridges, &homes) {
+            // The bridge is a child of the agent that delegated.
+            let host = by_pid
+                .get(&job.bridge)
+                .and_then(|bridge| by_pid.get(&bridge.parent?))
+                .and_then(|host| provider(host));
+            // A Claude host delegates from a subagent. The transcript knows a
+            // background one by its id; a foreground one only by its call,
+            // which the subagent's own record names.
+            let call = job.owner.as_ref().and_then(|owner| {
+                let transcript = claude_transcripts.get(job.host_session.as_ref()?)?;
+                let child = self.histories.get(transcript)?.claude.children.get(owner);
+                child.map(|child| child.tool.clone()).or_else(|| {
+                    let record = transcript
+                        .with_extension("")
+                        .join("subagents")
+                        .join(format!("agent-{owner}.meta.json"));
+                    Some(text(&native_json(&record)?, "toolUseId").to_owned())
+                        .filter(|call| safe_id(call))
+                })
+            });
+            snap.insert(SessionActivity {
+                provider: job.provider,
+                id: job.id,
+                state: State::Working,
+                evidence: "companion-execution".into(),
+                reason: "delegated job running".into(),
+                foreground_wait: None,
+                uncertain_demand: false,
+                project: job.project,
+                delegated: Some(Delegation {
+                    by: host.map(|agent| agent.token().to_owned()),
+                    session: job.host_session.unwrap_or_default(),
+                    call,
+                }),
+                subagents: Vec::new(),
             });
         }
         let sessions = std::mem::take(&mut snap.sessions);
@@ -765,6 +834,7 @@ impl ActivityCollector {
         let mut unresolved = false;
         let mut stale_child = false;
         let mut incomplete = path.is_none();
+        let mut subagents = Vec::new();
         if path.is_none() && state != State::Working {
             state = State::Unknown;
         }
@@ -839,6 +909,7 @@ impl ActivityCollector {
                 proc_start(v).unwrap_or(i64::MAX),
                 &incomplete_children,
             );
+            subagents = h.claude.subagents(proc_start(v).unwrap_or(i64::MAX));
             stale_child = h
                 .claude
                 .oldest_unfinished()
@@ -899,6 +970,9 @@ impl ActivityCollector {
             .into(),
             foreground_wait: wait.then(|| text(v, "waitingFor").to_owned()),
             uncertain_demand: state == State::Unknown && unresolved,
+            project: project(text(v, "cwd")),
+            delegated: None,
+            subagents,
         });
     }
 }

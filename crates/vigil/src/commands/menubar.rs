@@ -1,16 +1,32 @@
-//! `vigil menubar` — print the SwiftBar menu for the menu-bar plugin.
+//! `vigil menubar` — the SwiftBar menu, in plain words.
 //!
-//! Runs every few seconds, so it reads only the daemon tick file and the mode
-//! file: no process scan, no `launchctl`, no helper round-trip. The three mode
-//! items call back into this same binary (`vigil mode <m>`), then refresh.
+//! One frame is the whole menu: the menu-bar title (an eye, open while Vigil
+//! keeps the Mac awake), then what is happening and why, who is working, the
+//! power source, the three modes and the actions. It reads only the daemon tick
+//! and the mode file: no process scan, no `launchctl`, no helper round-trip.
 //!
-//! Output follows the SwiftBar plugin format: the first line is the menu-bar
-//! title, `---` separates sections, and `key=value` pairs after ` | ` are line
-//! parameters (`sfimage` = SF Symbol, `checked`, `bash`/`paramN`/`terminal`/
+//! `--stream` runs as a SwiftBar streamable plugin: it prints a frame after a
+//! `~~~` line whenever the menu changes, so the menu follows the daemon within
+//! a second, and the eye blinks while it watches. SwiftBar starts a streamable
+//! plugin once and restarts it only on a refresh (measured on 2.1.1), so the
+//! loop never ends by itself while SwiftBar is its parent.
+//!
+//! Output follows the SwiftBar plugin format: the first line is the title,
+//! `---` separates sections, and `key=value` pairs after ` | ` are line
+//! parameters (`color` = `light,dark`, `checked`, `bash`/`paramN`/`terminal`/
 //! `refresh` for actions).
+//!
+//! Two ways to draw an SF Symbol, and they are not interchangeable. The title
+//! uses `sfimage`, which the menu bar tints as its own. A menu line names the
+//! symbol in its text (`:circle.fill:`) and tints it with `sfcolor`: SwiftBar
+//! applies `sfcolor` to symbols in text only, and when it patches a changed
+//! line in place an `sfimage` is lost (seen on 2.1.1, macOS 27).
 
 use std::fmt::Write as _;
+use std::time::{Duration, Instant};
 
+use chrono::TimeZone;
+use vigil::activity::{AgentRow, State as Work};
 use vigil::daemon::tick::{self, TickSnapshot};
 use vigil::mode::{self, Mode};
 
@@ -18,7 +34,7 @@ use super::{load_config_or_exit, now_unix};
 
 /// What the daemon is doing, as the menu bar shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
+pub(super) enum State {
     /// No fresh tick: the daemon is not running or not ticking.
     Down,
     Holding,
@@ -32,7 +48,7 @@ enum State {
 }
 
 impl State {
-    fn of(tick: Option<&TickSnapshot>, now: i64) -> State {
+    pub(super) fn of(tick: Option<&TickSnapshot>, now: i64) -> State {
         let Some(t) = tick else {
             return State::Down;
         };
@@ -54,118 +70,513 @@ impl State {
             State::Engaging
         }
     }
+}
 
-    fn symbol(self) -> &'static str {
-        match self {
-            State::Down => "exclamationmark.triangle",
-            State::Holding | State::Engaging => "cup.and.saucer.fill",
-            State::Thermal => "thermometer.high",
-            State::Battery => "battery.25percent",
-            State::Idle => "cup.and.saucer",
+const AMBER: &str = "#B25E00,#FFC766";
+const GREEN: &str = "#1F8A3B,#32D74B";
+const ORANGE: &str = "#C25A00,#FF9F0A";
+const RED: &str = "#C4281C,#FF453A";
+/// Body text that stays readable whether or not the line has an action.
+const INK: &str = "#1D1D1F,#F5F5F7";
+const QUIET: &str = "#6E6E73,#98989D";
+
+/// The eye in the menu bar: open while Vigil keeps watch, a moon when the Mac
+/// is free to sleep, and the reason itself when a guard has stepped in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Face {
+    Open,
+    /// The work is done and the hold is about to end.
+    Drowsy,
+    Opening,
+    Moon,
+    /// Keep-awake is turned off.
+    Shut,
+    Battery,
+    Hot,
+    Down,
+}
+
+impl Face {
+    fn of(state: State, t: Option<&TickSnapshot>, requested: Mode) -> Face {
+        match state {
+            State::Down => Face::Down,
+            State::Thermal => Face::Hot,
+            State::Battery => Face::Battery,
+            State::Engaging => Face::Opening,
+            State::Idle if requested == Mode::Off => Face::Shut,
+            State::Idle => Face::Moon,
+            State::Holding if t.is_some_and(lingering) => Face::Drowsy,
+            State::Holding => Face::Open,
         }
     }
 
-    fn sentence(self) -> &'static str {
+    /// `blink` is the closed half of a blink; only an open eye blinks.
+    fn symbol(self, blink: bool) -> &'static str {
         match self {
-            State::Down => "Daemon not running — try 'vigil doctor'",
-            State::Holding => "Holding — this Mac will not sleep",
-            State::Thermal => "Released — thermal pressure",
-            State::Battery => "Released — battery below the floor",
-            State::Engaging => "Engaging…",
-            State::Idle => "Idle — this Mac may sleep",
+            Face::Open if blink => "eye.half.closed.fill",
+            Face::Open => "eye.fill",
+            Face::Drowsy => "eye.half.closed.fill",
+            Face::Opening => "eye",
+            Face::Moon => "moon.zzz",
+            Face::Shut => "eye.slash",
+            Face::Battery => "battery.25percent",
+            Face::Hot => "thermometer.high",
+            Face::Down => "exclamationmark.triangle.fill",
+        }
+    }
+
+    /// The tint of the face beside the headline.
+    fn color(self) -> &'static str {
+        match self {
+            Face::Open | Face::Drowsy | Face::Opening => AMBER,
+            Face::Battery | Face::Hot => ORANGE,
+            Face::Down => RED,
+            Face::Moon | Face::Shut => QUIET,
         }
     }
 }
 
-fn count(value: Option<u32>) -> String {
-    value
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| "unknown".into())
+/// Only the release grace still holds: the work itself has ended.
+fn lingering(t: &TickSnapshot) -> bool {
+    t.mode == Mode::Auto && t.grace_remaining > 0 && t.refcount_active == 0
 }
 
-/// Render the whole menu. `requested` is the mode file (so a click shows at
-/// once, before the daemon's next tick); `exe` is this binary, for the actions.
-fn render(tick: Option<&TickSnapshot>, requested: Mode, now: i64, exe: &str) -> String {
-    let state = State::of(tick, now);
+fn working(t: &TickSnapshot) -> u32 {
+    t.working.unwrap_or(0)
+}
+
+fn agents(n: u32, singular: &str, plural: &str) -> String {
+    if n == 1 {
+        format!("1 agent {singular}")
+    } else {
+        format!("{n} agents {plural}")
+    }
+}
+
+/// `10:52 PM` today, `Fri 10:52 PM` on another day.
+fn clock<Tz: TimeZone>(at: i64, now: i64, zone: &Tz) -> Option<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let at = zone.timestamp_opt(at, 0).single()?;
+    let today = zone.timestamp_opt(now, 0).single()?.date_naive();
+    let format = if at.date_naive() == today {
+        "%-I:%M %p"
+    } else {
+        "%a %-I:%M %p"
+    };
+    Some(at.format(format).to_string())
+}
+
+/// A provider token as a person writes the product's name.
+fn name(provider: &str) -> String {
+    match provider {
+        "claude" => "Claude".into(),
+        "codex" => "Codex".into(),
+        "copilot" => "Copilot".into(),
+        "opencode" => "OpenCode".into(),
+        "antigravity" => "Antigravity".into(),
+        other => {
+            let mut letters = other.chars();
+            letters
+                .next()
+                .map(|first| first.to_uppercase().chain(letters).collect())
+                .unwrap_or_default()
+        }
+    }
+}
+
+/// A value inside a SwiftBar line: ` | ` would start the parameters early.
+fn plain(text: &str) -> String {
+    text.replace('|', "/").replace(['\n', '\r'], " ")
+}
+
+/// How an agent's state is marked: a symbol and tint in the menu, a glyph in
+/// `vigil status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Mark {
+    Working,
+    Maybe,
+    Waiting,
+    Idle,
+}
+
+impl Mark {
+    fn symbol(self) -> (&'static str, &'static str) {
+        match self {
+            Mark::Working => ("circle.fill", GREEN),
+            Mark::Maybe => ("circle.dotted", AMBER),
+            Mark::Waiting => ("circle.lefthalf.filled", ORANGE),
+            Mark::Idle => ("circle", QUIET),
+        }
+    }
+
+    pub(super) fn glyph(self) -> char {
+        match self {
+            Mark::Working => '●',
+            Mark::Maybe => '◌',
+            Mark::Waiting => '◐',
+            Mark::Idle => '○',
+        }
+    }
+}
+
+/// One agent and the helpers working for it, in words alone, so the menu and
+/// `vigil status` say the same thing.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Agent {
+    pub(super) mark: Mark,
+    pub(super) text: String,
+    pub(super) helpers: Vec<String>,
+}
+
+/// The agents to list, most active first. A process Vigil saw but neither
+/// read nor holds for is not an agent to show.
+pub(super) fn agent_list(rows: &[AgentRow], vscode: bool, wrappers: u32) -> Vec<Agent> {
+    let mut list: Vec<_> = rows
+        .iter()
+        .filter_map(|row| {
+            let (mark, doing) = match row.state {
+                Work::Working => (Mark::Working, "working"),
+                Work::Unknown if row.uncertain => (Mark::Maybe, "may be working"),
+                Work::Unknown => return None,
+                Work::Waiting => (Mark::Waiting, "waiting for you"),
+                Work::Idle => (Mark::Idle, "idle"),
+            };
+            let mut who = name(&row.provider);
+            if let Some(project) = row.project.as_deref().filter(|p| !p.is_empty()) {
+                let _ = write!(who, " · {}", plain(project));
+            }
+            let whom = match (&row.delegated_by, row.state) {
+                (Some(host), Work::Working) => format!(" for {}", name(host)),
+                _ => String::new(),
+            };
+            let helpers = row.helpers.iter().map(|helper| {
+                let label = plain(&helper.label);
+                match &helper.provider {
+                    Some(provider) if label.is_empty() => name(provider),
+                    Some(provider) => format!("{} · {label}", name(provider)),
+                    None => label,
+                }
+            });
+            Some(Agent {
+                mark,
+                text: format!("{who} — {doing}{whom}"),
+                helpers: helpers.collect(),
+            })
+        })
+        .collect();
+    let working = |text: String| Agent {
+        mark: Mark::Working,
+        text,
+        helpers: Vec::new(),
+    };
+    if vscode {
+        list.push(working("Copilot Chat · VS Code — working".into()));
+    }
+    if wrappers > 0 {
+        list.push(working(format!(
+            "{wrappers} started with 'vigil run' — working"
+        )));
+    }
+    list.sort();
+    list
+}
+
+/// Everything one frame is drawn from.
+pub(super) struct View<'a, Tz: TimeZone> {
+    pub(super) tick: Option<&'a TickSnapshot>,
+    /// The mode file, so a click shows at once, before the daemon's next tick.
+    pub(super) requested: Mode,
+    pub(super) now: i64,
+    pub(super) battery_floor: u32,
+    /// This binary, for the actions.
+    pub(super) exe: &'a str,
+    pub(super) zone: &'a Tz,
+}
+
+/// The two or three lines at the top: what is happening, and why.
+pub(super) fn headline<Tz: TimeZone>(v: &View<Tz>, state: State) -> (&'static str, Vec<String>)
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let Some(t) = v.tick.filter(|_| state != State::Down) else {
+        return (
+            "Vigil is not running",
+            vec!["Your Mac sleeps on its usual schedule".into()],
+        );
+    };
+    let since = t
+        .changed_at
+        .and_then(|at| clock(at, v.now, v.zone))
+        .map(|at| format!(" · since {at}"))
+        .unwrap_or_default();
+    let busy = working(t);
+    // What asks for the hold, most certain first.
+    let why = if t.mode == Mode::On {
+        "You chose Always".to_string()
+    } else if busy > 0 {
+        agents(busy, "is working", "are working")
+    } else if t.uncertain.unwrap_or(0) > 0 {
+        "An agent may still be working".into()
+    } else if t.wrappers.unwrap_or(0) > 0 {
+        "A command started with 'vigil run' is going".into()
+    } else if t.vscode == Some(true) {
+        "Copilot Chat in VS Code is working".into()
+    } else if t.grace_remaining > 0 {
+        format!(
+            "Work just finished · sleep is allowed in {}s",
+            t.grace_remaining
+        )
+    } else {
+        "No agents are working".into()
+    };
+    let pct = t
+        .battery_pct
+        .map(|pct| format!(" ({pct}%)"))
+        .unwrap_or_default();
+    match state {
+        State::Down => unreachable!("handled above"),
+        State::Holding => ("Staying awake", vec![format!("{why}{since}")]),
+        State::Engaging => ("Staying awake in a moment", vec![why]),
+        State::Thermal => (
+            "Letting your Mac cool down",
+            vec![
+                format!("It is running hot{since}"),
+                "Staying awake resumes once it has cooled".into(),
+            ],
+        ),
+        State::Battery => (
+            "Letting your Mac sleep",
+            vec![
+                format!("Battery is low{pct}{since}"),
+                "Plug in to keep agents running".into(),
+            ],
+        ),
+        State::Idle if t.mode == Mode::Off && busy > 0 => (
+            "Not keeping your Mac awake",
+            vec![
+                "You chose Never".into(),
+                format!(
+                    "{} and will pause if it sleeps",
+                    agents(busy, "is working", "are working")
+                ),
+            ],
+        ),
+        State::Idle if t.mode == Mode::Off => {
+            ("Not keeping your Mac awake", vec!["You chose Never".into()])
+        }
+        State::Idle => ("Free to sleep", vec![format!("{why}{since}")]),
+    }
+}
+
+/// The power source and where the battery guard steps in: symbol, its tint,
+/// and the words.
+pub(super) fn power(
+    t: &TickSnapshot,
+    state: State,
+    floor: u32,
+) -> Option<(&'static str, &'static str, String)> {
+    let pct = t.battery_pct;
+    let level = pct.map(|pct| format!(" · {pct}%")).unwrap_or_default();
+    if !t.on_battery? {
+        return Some(("powerplug.fill", QUIET, format!("Plugged in{level}")));
+    }
+    let symbol = match pct {
+        Some(88..) => "battery.100percent",
+        Some(63..) => "battery.75percent",
+        Some(38..) => "battery.50percent",
+        Some(13..) => "battery.25percent",
+        _ => "battery.0percent",
+    };
+    Some(if state == State::Battery {
+        (
+            symbol,
+            ORANGE,
+            format!("On battery{level} · below the {floor}% limit"),
+        )
+    } else {
+        (
+            symbol,
+            QUIET,
+            format!("On battery{level} · sleep is allowed below {floor}%"),
+        )
+    })
+}
+
+/// Render one frame. `blink` draws the closed half of a blink in the title.
+fn render<Tz: TimeZone>(v: &View<Tz>, blink: bool) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let state = State::of(v.tick, v.now);
+    let face = Face::of(state, v.tick, v.requested);
+    let live = v.tick.filter(|_| state != State::Down);
+    let exe = v.exe;
     let mut o = String::new();
 
-    // Title: the state symbol, plus the word for a manual mode so a forgotten
-    // override stays visible.
-    let word = match requested {
-        Mode::Auto => "",
-        Mode::On => "ON",
-        Mode::Off => "OFF",
+    // Title: the eye, the number of agents it watches, and the word for a
+    // manual mode so a forgotten override stays visible.
+    let word = match (v.requested, live.map(working)) {
+        (Mode::On, _) => "Always".to_string(),
+        (Mode::Off, _) => "Never".to_string(),
+        (Mode::Auto, Some(n)) if state == State::Holding && n > 0 => n.to_string(),
+        (Mode::Auto, _) => String::new(),
     };
-    let _ = writeln!(o, "{word} | sfimage={}", state.symbol());
+    let _ = writeln!(o, "{word} | sfimage={}", face.symbol(blink));
     o.push_str("---\n");
-    let _ = writeln!(o, "{}", state.sentence());
-    if let Some(t) = tick.filter(|_| state != State::Down) {
-        if let (Some(working), Some(waiting), Some(idle), Some(unknown)) =
-            (t.working, t.waiting, t.idle, t.unknown)
-        {
-            let _ = writeln!(
-                o,
-                "Sessions: {working} working, {waiting} waiting, {idle} idle, {unknown} unknown"
-            );
-            let _ = writeln!(
-                o,
-                "Detected hosts: {} · wrappers: {} · uncertain demand: {}",
-                count(t.detected_hosts),
-                count(t.wrappers),
-                count(t.uncertain)
-            );
-            if t.vscode == Some(true) {
-                o.push_str("VS Code Copilot Chat demand\n");
-            }
-        } else {
-            o.push_str("Session counts unknown — legacy tick\n");
-        }
-        let _ = writeln!(o, "Policy: {}", t.policy_reason());
-        if t.grace_remaining > 0 {
-            let _ = writeln!(o, "Release grace: {}s remaining", t.grace_remaining);
-        }
+
+    let (title, details) = headline(v, state);
+    let _ = writeln!(
+        o,
+        ":{}: {title} | sfcolor={} color={INK}",
+        face.symbol(false),
+        face.color()
+    );
+    for detail in details {
+        let _ = writeln!(o, "{detail} | size=12 color={QUIET}");
+    }
+    if state == State::Down {
         let _ = writeln!(
             o,
-            "Cached evaluation: {}s ago",
-            now.saturating_sub(t.updated_at).max(0)
+            "Find out why… | bash=\"{exe}\" param0=doctor terminal=true"
         );
     }
+
+    if let Some(t) = live {
+        let list = agent_list(&t.sessions, t.vscode == Some(true), t.wrappers.unwrap_or(0));
+        if !list.is_empty() {
+            o.push_str("---\n");
+            const AGENTS: usize = 10;
+            const HELPERS: usize = 8;
+            for agent in list.iter().take(AGENTS) {
+                // The agent's own mark is drawn a little small, so the list
+                // reads as agents with their helpers hung beneath.
+                let (symbol, color) = agent.mark.symbol();
+                let _ = writeln!(
+                    o,
+                    ":{symbol}: {} | sfcolor={color} sfsize=10 color={INK}",
+                    agent.text
+                );
+                let more = agent.helpers.len().saturating_sub(HELPERS);
+                let mut branches: Vec<_> = agent.helpers.iter().take(HELPERS).cloned().collect();
+                if more > 0 {
+                    branches.push(format!("and {more} more"));
+                }
+                for (at, branch) in branches.iter().enumerate() {
+                    let joint = if at + 1 == branches.len() {
+                        '└'
+                    } else {
+                        '├'
+                    };
+                    // SwiftBar trims a line unless told not to.
+                    let _ = writeln!(o, "     {joint} {branch} | trim=false color={INK}");
+                }
+            }
+            if list.len() > AGENTS {
+                let _ = writeln!(
+                    o,
+                    "and {} more | size=12 color={QUIET}",
+                    list.len() - AGENTS
+                );
+            }
+        }
+        if let Some((symbol, tint, text)) = power(t, state, v.battery_floor) {
+            o.push_str("---\n");
+            let _ = writeln!(o, ":{symbol}: {text} | sfcolor={tint} color={QUIET}");
+        }
+    }
+
     o.push_str("---\n");
+    let _ = writeln!(o, "Keep this Mac awake | size=12 color={QUIET}");
     for (label, m) in [
-        ("Auto — follow agents", Mode::Auto),
-        ("Keep awake", Mode::On),
-        ("Never hold", Mode::Off),
+        ("While agents are working", Mode::Auto),
+        ("Always", Mode::On),
+        ("Never", Mode::Off),
     ] {
         let _ = writeln!(
             o,
             "{label} | checked={} bash=\"{exe}\" param0=mode param1={} terminal=false refresh=true",
-            m == requested,
+            m == v.requested,
             m.as_str(),
         );
     }
     o.push_str("---\n");
     let _ = writeln!(
         o,
-        "Refresh now | bash=\"{exe}\" param0=refresh terminal=false refresh=true"
+        "Check again | bash=\"{exe}\" param0=refresh terminal=false refresh=true"
     );
-    let _ = writeln!(o, "Status… | bash=\"{exe}\" param0=status terminal=true");
+    let _ = writeln!(o, "Details… | bash=\"{exe}\" param0=status terminal=true");
     let _ = writeln!(
         o,
-        "Log… | bash=\"{exe}\" param0=log param1=-f terminal=true"
+        "History… | bash=\"{exe}\" param0=log param1=-f terminal=true"
     );
     o
 }
 
-pub fn run() -> ! {
+/// How often the open eye blinks, and for how long it stays shut.
+const BLINK_EVERY: Duration = Duration::from_secs(7);
+const BLINK: Duration = Duration::from_millis(160);
+
+/// Print `frame` as the next streamed update. A closed pipe means SwiftBar has
+/// gone, and with it the menu.
+fn emit(frame: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    if out
+        .write_all(b"~~~\n")
+        .and_then(|()| out.write_all(frame.as_bytes()))
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        std::process::exit(0);
+    }
+}
+
+pub fn run(stream: bool) -> ! {
     let cfg = load_config_or_exit();
-    let tick = tick::read(std::path::Path::new(&cfg.daemon_tick_file));
-    let requested = mode::read(std::path::Path::new(&cfg.mode_file));
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "vigil".to_string());
-    // Plain print: SwiftBar parses this, so no ANSI.
-    print!("{}", render(tick.as_ref(), requested, now_unix(), &exe));
-    std::process::exit(0);
+    let frame = |blink: bool| {
+        let tick = tick::read(std::path::Path::new(&cfg.daemon_tick_file));
+        let requested = mode::read(std::path::Path::new(&cfg.mode_file));
+        let now = now_unix();
+        let view = View {
+            tick: tick.as_ref(),
+            requested,
+            now,
+            battery_floor: cfg.battery_floor_pct,
+            exe: &exe,
+            zone: &chrono::Local,
+        };
+        let open = Face::of(State::of(view.tick, now), view.tick, requested) == Face::Open;
+        (render(&view, blink), open)
+    };
+    if !stream {
+        // Plain print: SwiftBar parses this, so no ANSI.
+        print!("{}", frame(false).0);
+        std::process::exit(0);
+    }
+    let mut shown = String::new();
+    let mut blink_at = Instant::now() + BLINK_EVERY;
+    loop {
+        let (menu, open) = frame(false);
+        if menu != shown {
+            emit(&menu);
+            shown = menu;
+        } else if open && Instant::now() >= blink_at {
+            emit(&frame(true).0);
+            std::thread::sleep(BLINK);
+            emit(&shown);
+            blink_at = Instant::now() + BLINK_EVERY;
+        }
+        // SwiftBar is the parent. Orphaned, there is no menu left to draw.
+        if unsafe { libc::getppid() } == 1 {
+            std::process::exit(0);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 #[cfg(test)]
@@ -189,6 +600,53 @@ mod tests {
             working: Some(2),
             ..Default::default()
         }
+    }
+    fn session(provider: &str, project: Option<&str>, state: Work) -> AgentRow {
+        AgentRow {
+            provider: provider.into(),
+            project: project.map(str::to_owned),
+            state,
+            delegated_by: None,
+            uncertain: false,
+            helpers: Vec::new(),
+        }
+    }
+    fn helper(provider: Option<&str>, label: &str) -> vigil::activity::Helper {
+        vigil::activity::Helper {
+            provider: provider.map(str::to_owned),
+            label: label.into(),
+        }
+    }
+    fn menu_at(tick: Option<&TickSnapshot>, requested: Mode, blink: bool) -> String {
+        let view = View {
+            tick,
+            requested,
+            now: NOW,
+            battery_floor: 20,
+            exe: "/a b/vigil",
+            zone: &chrono::Utc,
+        };
+        render(&view, blink)
+    }
+    fn menu(tick: Option<&TickSnapshot>, requested: Mode) -> String {
+        menu_at(tick, requested, false)
+    }
+    /// The lines above the first separator after the title: headline and why.
+    fn top(menu: &str) -> Vec<&str> {
+        menu.split("---\n")
+            .nth(1)
+            .unwrap()
+            .lines()
+            .map(|line| line.split(" | ").next().unwrap())
+            // Without the symbol a line leads with.
+            .map(|text| match text.split_once(": ") {
+                Some((symbol, rest)) if symbol.starts_with(':') => rest,
+                _ => text,
+            })
+            .collect()
+    }
+    fn title(menu: &str) -> &str {
+        menu.lines().next().unwrap()
     }
 
     #[test]
@@ -273,60 +731,344 @@ mod tests {
     }
 
     #[test]
-    fn menu_bytes_exact_holding_auto() {
-        let want = " | sfimage=cup.and.saucer.fill\n\
+    fn menu_bytes_exact_staying_awake_for_agents() {
+        let t = TickSnapshot {
+            working: Some(3),
+            refcount_active: 3,
+            changed_at: Some(NOW - 3600),
+            on_battery: Some(true),
+            battery_pct: Some(64),
+            sessions: vec![
+                session("claude", Some("atlas"), Work::Idle),
+                session("copilot", None, Work::Waiting),
+                // A job whose delegating session is not in the list.
+                AgentRow {
+                    delegated_by: Some("claude".into()),
+                    ..session("codex", Some("elsewhere"), Work::Working)
+                },
+                AgentRow {
+                    helpers: vec![
+                        helper(Some("codex"), "atlas-api"),
+                        helper(Some("opencode"), ""),
+                        helper(None, "Explore · Find the | callers"),
+                    ],
+                    ..session("claude", Some("vigil"), Work::Working)
+                },
+                // Seen, unreadable and not held for: not an agent to show.
+                session("claude", None, Work::Unknown),
+                AgentRow {
+                    uncertain: true,
+                    ..session("opencode", Some("a | b"), Work::Unknown)
+                },
+            ],
+            ..tick()
+        };
+        let want = "3 | sfimage=eye.fill\n\
             ---\n\
-            Holding — this Mac will not sleep\n\
-            Sessions: 2 working, 0 waiting, 0 idle, 0 unknown\n\
-            Detected hosts: 0 · wrappers: 0 · uncertain demand: 0\n\
-            Policy: working-sessions\n\
-            Cached evaluation: 3s ago\n\
+            :eye.fill: Staying awake | sfcolor=#B25E00,#FFC766 color=#1D1D1F,#F5F5F7\n\
+            3 agents are working · since 9:13 PM | size=12 color=#6E6E73,#98989D\n\
             ---\n\
-            Auto — follow agents | checked=true bash=\"/a b/vigil\" param0=mode param1=auto terminal=false refresh=true\n\
-            Keep awake | checked=false bash=\"/a b/vigil\" param0=mode param1=on terminal=false refresh=true\n\
-            Never hold | checked=false bash=\"/a b/vigil\" param0=mode param1=off terminal=false refresh=true\n\
+            :circle.fill: Claude · vigil — working | sfcolor=#1F8A3B,#32D74B sfsize=10 color=#1D1D1F,#F5F5F7\n\
+            \x20    ├ Codex · atlas-api | trim=false color=#1D1D1F,#F5F5F7\n\
+            \x20    ├ OpenCode | trim=false color=#1D1D1F,#F5F5F7\n\
+            \x20    └ Explore · Find the / callers | trim=false color=#1D1D1F,#F5F5F7\n\
+            :circle.fill: Codex · elsewhere — working for Claude | sfcolor=#1F8A3B,#32D74B sfsize=10 color=#1D1D1F,#F5F5F7\n\
+            :circle.dotted: OpenCode · a / b — may be working | sfcolor=#B25E00,#FFC766 sfsize=10 color=#1D1D1F,#F5F5F7\n\
+            :circle.lefthalf.filled: Copilot — waiting for you | sfcolor=#C25A00,#FF9F0A sfsize=10 color=#1D1D1F,#F5F5F7\n\
+            :circle: Claude · atlas — idle | sfcolor=#6E6E73,#98989D sfsize=10 color=#1D1D1F,#F5F5F7\n\
             ---\n\
-            Refresh now | bash=\"/a b/vigil\" param0=refresh terminal=false refresh=true\n\
-            Status… | bash=\"/a b/vigil\" param0=status terminal=true\n\
-            Log… | bash=\"/a b/vigil\" param0=log param1=-f terminal=true\n";
-        assert_eq!(render(Some(&tick()), Mode::Auto, NOW, "/a b/vigil"), want);
+            :battery.75percent: On battery · 64% · sleep is allowed below 20% | sfcolor=#6E6E73,#98989D color=#6E6E73,#98989D\n\
+            ---\n\
+            Keep this Mac awake | size=12 color=#6E6E73,#98989D\n\
+            While agents are working | checked=true bash=\"/a b/vigil\" param0=mode param1=auto terminal=false refresh=true\n\
+            Always | checked=false bash=\"/a b/vigil\" param0=mode param1=on terminal=false refresh=true\n\
+            Never | checked=false bash=\"/a b/vigil\" param0=mode param1=off terminal=false refresh=true\n\
+            ---\n\
+            Check again | bash=\"/a b/vigil\" param0=refresh terminal=false refresh=true\n\
+            Details… | bash=\"/a b/vigil\" param0=status terminal=true\n\
+            History… | bash=\"/a b/vigil\" param0=log param1=-f terminal=true\n";
+        assert_eq!(menu(Some(&t), Mode::Auto), want);
+    }
+
+    #[test]
+    fn every_state_says_what_is_happening_and_why_in_plain_words() {
+        let idle = TickSnapshot {
+            refcount_active: 0,
+            working: Some(0),
+            desired_hold: false,
+            engaged: false,
+            ..tick()
+        };
+        let released = TickSnapshot {
+            engaged: false,
+            changed_at: Some(NOW - 60),
+            ..tick()
+        };
+        let cases: &[(TickSnapshot, &[&str], &str)] = &[
+            (
+                TickSnapshot {
+                    working: Some(1),
+                    ..tick()
+                },
+                &["Staying awake", "1 agent is working"],
+                "1 | sfimage=eye.fill",
+            ),
+            (
+                TickSnapshot {
+                    working: Some(0),
+                    uncertain: Some(1),
+                    ..tick()
+                },
+                &["Staying awake", "An agent may still be working"],
+                " | sfimage=eye.fill",
+            ),
+            (
+                TickSnapshot {
+                    working: Some(0),
+                    wrappers: Some(1),
+                    ..tick()
+                },
+                &[
+                    "Staying awake",
+                    "A command started with 'vigil run' is going",
+                ],
+                " | sfimage=eye.fill",
+            ),
+            (
+                TickSnapshot {
+                    working: Some(0),
+                    vscode: Some(true),
+                    ..tick()
+                },
+                &["Staying awake", "Copilot Chat in VS Code is working"],
+                " | sfimage=eye.fill",
+            ),
+            (
+                TickSnapshot {
+                    working: Some(0),
+                    refcount_active: 0,
+                    grace_remaining: 12,
+                    ..tick()
+                },
+                &[
+                    "Staying awake",
+                    "Work just finished · sleep is allowed in 12s",
+                ],
+                " | sfimage=eye.half.closed.fill",
+            ),
+            (
+                released.clone(),
+                &["Staying awake in a moment", "2 agents are working"],
+                " | sfimage=eye",
+            ),
+            (
+                TickSnapshot {
+                    battery_cut: true,
+                    battery_pct: Some(19),
+                    ..released.clone()
+                },
+                &[
+                    "Letting your Mac sleep",
+                    "Battery is low (19%) · since 10:12 PM",
+                    "Plug in to keep agents running",
+                ],
+                " | sfimage=battery.25percent",
+            ),
+            (
+                TickSnapshot {
+                    cooling: true,
+                    ..released.clone()
+                },
+                &[
+                    "Letting your Mac cool down",
+                    "It is running hot · since 10:12 PM",
+                    "Staying awake resumes once it has cooled",
+                ],
+                " | sfimage=thermometer.high",
+            ),
+            (
+                TickSnapshot {
+                    changed_at: Some(NOW - 86_400),
+                    ..idle.clone()
+                },
+                &[
+                    "Free to sleep",
+                    "No agents are working · since Mon 10:13 PM",
+                ],
+                " | sfimage=moon.zzz",
+            ),
+        ];
+        for (t, lines, bar) in cases {
+            let menu = menu(Some(t), Mode::Auto);
+            assert_eq!(top(&menu), *lines);
+            assert_eq!(title(&menu), *bar, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_manual_mode_is_named_in_the_bar_and_explained_in_the_menu() {
+        let always = TickSnapshot {
+            mode: Mode::On,
+            working: Some(0),
+            refcount_active: 0,
+            ..tick()
+        };
+        let m = menu(Some(&always), Mode::On);
+        assert_eq!(title(&m), "Always | sfimage=eye.fill");
+        assert_eq!(top(&m), ["Staying awake", "You chose Always"]);
+        assert!(m.contains("Always | checked=true"), "{m}");
+
+        let never = TickSnapshot {
+            mode: Mode::Off,
+            engaged: false,
+            ..tick()
+        };
+        let m = menu(Some(&never), Mode::Off);
+        assert_eq!(title(&m), "Never | sfimage=eye.slash");
+        assert_eq!(
+            top(&m),
+            [
+                "Not keeping your Mac awake",
+                "You chose Never",
+                "2 agents are working and will pause if it sleeps",
+            ]
+        );
+        let quiet = TickSnapshot {
+            working: Some(0),
+            ..never
+        };
+        assert_eq!(
+            top(&menu(Some(&quiet), Mode::Off)),
+            ["Not keeping your Mac awake", "You chose Never"]
+        );
     }
 
     #[test]
     fn requested_mode_shows_before_the_daemon_applies_it() {
         // The tick still says auto; the mode file already says on.
-        let menu = render(Some(&tick()), Mode::On, NOW, "vigil");
-        assert!(menu.starts_with("ON | sfimage="), "{menu}");
-        assert!(menu.contains("Keep awake | checked=true"), "{menu}");
+        let m = menu(Some(&tick()), Mode::On);
+        assert!(title(&m).starts_with("Always | sfimage="), "{m}");
+        assert!(m.contains("Always | checked=true"), "{m}");
         assert!(
-            menu.contains("Auto — follow agents | checked=false"),
-            "{menu}"
+            m.contains("While agents are working | checked=false"),
+            "{m}"
         );
     }
 
     #[test]
-    fn daemon_down_hides_the_agent_count() {
-        let menu = render(None, Mode::Off, NOW, "vigil");
-        assert!(menu.starts_with("OFF | sfimage=exclamationmark.triangle\n"));
-        assert!(!menu.contains("Sessions:"), "{menu}");
-    }
-    #[test]
-    fn grace_remains_visible_without_fabricating_working_sessions() {
-        let t = TickSnapshot {
-            working: Some(0),
-            refcount_active: 0,
-            grace_remaining: 12,
+    fn daemon_down_says_so_and_offers_the_way_to_find_out_why() {
+        let m = menu(None, Mode::Off);
+        assert_eq!(title(&m), "Never | sfimage=exclamationmark.triangle.fill");
+        assert_eq!(
+            top(&m),
+            [
+                "Vigil is not running",
+                "Your Mac sleeps on its usual schedule",
+                "Find out why…",
+            ]
+        );
+        // A stale tick's agents and battery are not shown as current.
+        let stale = TickSnapshot {
+            updated_at: NOW - 60,
+            on_battery: Some(true),
+            sessions: vec![session("claude", None, Work::Working)],
             ..tick()
         };
-        let menu = render(Some(&t), Mode::Auto, NOW, "vigil");
-        assert!(menu.contains("Sessions: 0 working"));
-        assert!(menu.contains("Policy: release-grace"));
-        assert!(menu.contains("Release grace: 12s remaining"));
-        assert!(menu.contains("Refresh now | bash=\"vigil\" param0=refresh"));
+        let m = menu(Some(&stale), Mode::Auto);
+        assert_eq!(
+            m.split_once('\n').unwrap().1,
+            menu(None, Mode::Auto).split_once('\n').unwrap().1
+        );
     }
 
     #[test]
-    fn legacy_count_is_not_presented_as_session_count() {
+    fn only_the_open_eye_blinks() {
+        let watching = menu_at(Some(&tick()), Mode::Auto, true);
+        assert_eq!(title(&watching), "2 | sfimage=eye.half.closed.fill");
+        // The blink is the title alone; the menu below it does not move.
+        assert_eq!(
+            watching.split_once('\n').unwrap().1,
+            menu(Some(&tick()), Mode::Auto).split_once('\n').unwrap().1
+        );
+        let idle = TickSnapshot {
+            refcount_active: 0,
+            working: Some(0),
+            engaged: false,
+            ..tick()
+        };
+        assert_eq!(
+            menu_at(Some(&idle), Mode::Auto, true),
+            menu(Some(&idle), Mode::Auto)
+        );
+    }
+
+    #[test]
+    fn the_power_line_names_the_source_and_the_limit() {
+        let line = |t: &TickSnapshot, state| power(t, state, 20);
+        let on = |pct| TickSnapshot {
+            on_battery: Some(true),
+            battery_pct: pct,
+            ..tick()
+        };
+        assert_eq!(line(&tick(), State::Holding), None, "source unknown");
+        assert_eq!(
+            line(&on(Some(9)), State::Battery).unwrap(),
+            (
+                "battery.0percent",
+                ORANGE,
+                "On battery · 9% · below the 20% limit".to_string()
+            )
+        );
+        assert_eq!(
+            line(&on(None), State::Holding).unwrap(),
+            (
+                "battery.0percent",
+                QUIET,
+                "On battery · sleep is allowed below 20%".to_string()
+            )
+        );
+        for (pct, symbol) in [
+            (100, "100"),
+            (88, "100"),
+            (87, "75"),
+            (38, "50"),
+            (13, "25"),
+        ] {
+            assert_eq!(
+                line(&on(Some(pct)), State::Holding).unwrap().0,
+                format!("battery.{symbol}percent"),
+                "{pct}"
+            );
+        }
+        let plugged = TickSnapshot {
+            on_battery: Some(false),
+            battery_pct: Some(80),
+            ..tick()
+        };
+        assert_eq!(
+            line(&plugged, State::Holding).unwrap(),
+            ("powerplug.fill", QUIET, "Plugged in · 80%".to_string())
+        );
+    }
+
+    #[test]
+    fn a_long_list_of_helpers_is_cut_under_its_agent() {
+        let t = TickSnapshot {
+            sessions: vec![AgentRow {
+                helpers: (0..11)
+                    .map(|i| helper(None, &format!("task {i:02}")))
+                    .collect(),
+                ..session("claude", Some("vigil"), Work::Working)
+            }],
+            ..tick()
+        };
+        let m = menu(Some(&t), Mode::Auto);
+        assert_eq!(m.matches("├ task").count(), 8);
+        assert!(m.contains("     └ and 3 more | trim=false"), "{m}");
+    }
+
+    #[test]
+    fn a_legacy_tick_without_agent_rows_still_says_whether_the_mac_stays_awake() {
         let t = TickSnapshot {
             version: 1,
             working: None,
@@ -335,8 +1077,22 @@ mod tests {
             unknown: None,
             ..tick()
         };
-        let menu = render(Some(&t), Mode::Auto, NOW, "vigil");
-        assert!(menu.contains("Session counts unknown — legacy tick"));
-        assert!(!menu.contains("Sessions:"));
+        let m = menu(Some(&t), Mode::Auto);
+        assert_eq!(top(&m), ["Staying awake", "No agents are working"]);
+        assert_eq!(title(&m), " | sfimage=eye.fill");
+    }
+
+    #[test]
+    fn long_lists_are_cut_and_other_providers_are_named_as_written() {
+        let t = TickSnapshot {
+            sessions: (0..12)
+                .map(|i| session("gemini", Some(&format!("p{i:02}")), Work::Working))
+                .collect(),
+            ..tick()
+        };
+        let m = menu(Some(&t), Mode::Auto);
+        assert_eq!(m.matches("Gemini · p").count(), 10);
+        assert!(m.contains("and 2 more | "), "{m}");
+        assert_eq!(name(""), "");
     }
 }

@@ -36,6 +36,9 @@ fn session(id: &str, state: State) -> SessionActivity {
         reason: "fixture".into(),
         foreground_wait: None,
         uncertain_demand: false,
+        project: None,
+        delegated: None,
+        subagents: Vec::new(),
     }
 }
 #[test]
@@ -448,4 +451,177 @@ fn unknown_old_file_does_not_borrow_recent_sibling_fallback() {
         .set_times(std::fs::FileTimes::new().set_modified(time))
         .unwrap();
     assert!(!vigil::activity::scan::recent_file(&old, 300, now));
+}
+
+#[test]
+fn claude_lists_the_subagents_this_host_is_still_running() {
+    use serde_json::json;
+    let call = |uuid: &str, at: &str, id: &str, name: &str, kind: &str, asked: &str| {
+        json!({"uuid": uuid, "timestamp": at, "message": {"content": [
+            {"type": "tool_use", "id": id, "name": name,
+             "input": {"subagent_type": kind, "description": asked}}
+        ]}})
+    };
+    let result = |uuid: &str, id: &str| {
+        json!({"uuid": uuid, "timestamp": "2026-11-21T06:00:09Z", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": id}
+        ]}})
+    };
+    let mut c = vigil::activity::claude::Claude::default();
+    let host_start = chrono::DateTime::parse_from_rfc3339("2026-11-21T06:00:00Z")
+        .unwrap()
+        .timestamp();
+    let running = |c: &vigil::activity::claude::Claude, since| -> Vec<String> {
+        c.subagents(since).iter().map(|s| s.label()).collect()
+    };
+    // Left open by a host that is gone: not this host's subagent.
+    c.event(&call(
+        "u0",
+        "2026-11-21T05:00:00Z",
+        "old",
+        "Agent",
+        "Plan",
+        "Old plan",
+    ));
+    c.event(&call(
+        "u1",
+        "2026-11-21T06:00:01Z",
+        "fg-1",
+        "Agent",
+        "Explore",
+        "Find callers",
+    ));
+    c.event(&call(
+        "u2",
+        "2026-11-21T06:00:02Z",
+        "fg-2",
+        "Task",
+        "",
+        "Read the docs",
+    ));
+    // Another tool is not a subagent.
+    c.event(&call(
+        "u3",
+        "2026-11-21T06:00:03Z",
+        "bash-1",
+        "Bash",
+        "",
+        "ls",
+    ));
+    assert_eq!(
+        running(&c, host_start),
+        ["Explore · Find callers", "Read the docs"]
+    );
+    // A replayed event does not list twice.
+    c.event(&call(
+        "u2",
+        "2026-11-21T06:00:02Z",
+        "fg-2",
+        "Task",
+        "",
+        "Read the docs",
+    ));
+    assert_eq!(c.subagents(host_start).len(), 2);
+    c.event(&result("u4", "fg-1"));
+    assert_eq!(running(&c, host_start), ["Read the docs"]);
+    // A background launch answers its call at once and stays as a child,
+    // known by the call that launched it.
+    c.event(&call(
+        "u5",
+        "2026-11-21T06:00:05Z",
+        "bg-1",
+        "Agent",
+        "agent-companion",
+        "Fix the route",
+    ));
+    c.event(&json!({
+        "uuid": "u6", "timestamp": "2026-11-21T06:00:06Z",
+        "toolUseResult": {"isAsync": true, "status": "async_launched", "agentId": "child-1"},
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "bg-1"}]}
+    }));
+    let both = c.subagents(host_start);
+    assert_eq!(
+        both.iter().map(|s| s.label()).collect::<Vec<_>>(),
+        ["Read the docs", "agent-companion · Fix the route"]
+    );
+    assert_eq!(both[1].call, "bg-1");
+    assert_eq!(c.children["child-1"].tool, "bg-1");
+    c.event(&json!({
+        "uuid": "u7", "type": "queue-operation",
+        "content": "<task-notification><task-id>child-1</task-id><tool-use-id>bg-1</tool-use-id><status>completed</status></task-notification>"
+    }));
+    c.event(&result("u8", "fg-2"));
+    assert!(c.subagents(host_start).is_empty());
+    assert_eq!(
+        running(&c, 0),
+        ["Plan · Old plan"],
+        "still open in the file"
+    );
+}
+
+#[test]
+fn a_delegated_job_hangs_under_the_session_and_subagent_that_own_it() {
+    use vigil::activity::{Delegation, Helper, Subagent};
+    let subagent = |call: &str, kind: &str, asked: &str| Subagent {
+        call: call.into(),
+        kind: kind.into(),
+        description: asked.into(),
+    };
+    let job = |id: &str, project: &str, host: &str, call: Option<&str>| SessionActivity {
+        provider: "codex".into(),
+        project: Some(project.into()),
+        delegated: Some(Delegation {
+            by: Some("claude".into()),
+            session: host.into(),
+            call: call.map(str::to_owned),
+        }),
+        ..session(id, State::Working)
+    };
+    let s = ActivitySnapshot {
+        sessions: vec![
+            SessionActivity {
+                project: Some("atlas".into()),
+                subagents: vec![
+                    subagent("call-1", "agent-companion", "Fix the route"),
+                    subagent("call-2", "Explore", "Find callers"),
+                ],
+                ..session("host", State::Working)
+            },
+            // Owned by the first subagent: it stands in that subagent's place.
+            job("job-1", "atlas-api-route", "host", Some("call-1")),
+            // Its owner did not resolve: it still belongs to the session.
+            job("job-2", "atlas-api-proxy", "host", None),
+            // Its session is not one Vigil lists: it stands alone.
+            job("job-3", "elsewhere", "gone", None),
+            // An idle session's open calls are not helpers at work.
+            SessionActivity {
+                subagents: vec![subagent("call-9", "Plan", "Stale")],
+                ..session("quiet", State::Idle)
+            },
+        ],
+        ..Default::default()
+    };
+    let rows = s.rows();
+    let helper = |provider: Option<&str>, label: &str| Helper {
+        provider: provider.map(str::to_owned),
+        label: label.into(),
+    };
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].project.as_deref(), Some("atlas"));
+    assert_eq!(
+        rows[0].helpers,
+        [
+            helper(Some("codex"), "atlas-api-route"),
+            helper(None, "Explore · Find callers"),
+            helper(Some("codex"), "atlas-api-proxy"),
+        ]
+    );
+    assert_eq!(rows[0].delegated_by, None);
+    assert_eq!(
+        (rows[1].project.as_deref(), rows[1].delegated_by.as_deref()),
+        (Some("elsewhere"), Some("claude"))
+    );
+    assert!(rows[2].helpers.is_empty());
+    // The tree is for reading; every job still counts as an agent working.
+    assert_eq!((s.working(), s.demand()), (4, 4));
 }

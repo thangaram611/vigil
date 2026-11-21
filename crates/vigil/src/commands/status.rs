@@ -1,11 +1,13 @@
-//! `vigil status` — shared read-only activity, cached policy and power evidence.
-//! Exit is always 0 except for a usage violation.
+//! `vigil status` — is the Mac staying awake, why, and who is working, in the
+//! menu's own words; `--verbose` adds the evidence behind it. Read-only. Exit
+//! is always 0 except for a usage violation.
 
 use std::ffi::OsString;
 
 use vigil::activity::scan::Agent;
 use vigil::check::{CheckEngine, CheckMode, DaemonScanState, StatusSnapshot};
 
+use super::menubar::{State, View, agent_list, headline};
 use super::{load_config_or_exit, now_unix};
 
 /// Parsed `status` invocation mode.
@@ -54,7 +56,17 @@ pub fn run(args: Vec<OsString>) -> ! {
             print!("{}", snap.to_json());
         }
         Mode::Text { verbose } => {
-            render_text(snap, verbose);
+            anstream::println!("vigil status");
+            anstream::println!();
+            render_summary(snap, cfg.battery_floor_pct, now);
+            anstream::println!();
+            if verbose {
+                render_evidence(snap);
+            } else {
+                anstream::println!(
+                    "  more: 'vigil status --verbose' shows the evidence behind each line"
+                );
+            }
         }
     }
     std::process::exit(0);
@@ -170,8 +182,101 @@ fn expected_hold(snap: &StatusSnapshot) -> Option<&'static str> {
     })
 }
 
-/// Render live activity and label the age and identity of cached daemon policy.
-fn render_text(snap: &StatusSnapshot, verbose: bool) {
+/// What a person needs first: is the Mac staying awake, why, and who is
+/// working. The daemon's last evaluation decides the hold, so that is what is
+/// shown while it is fresh and provably this daemon's; a scan made just now
+/// stands in only when Vigil is down, and says so.
+fn render_summary(snap: &StatusSnapshot, battery_floor: u32, now: i64) {
+    let view = View {
+        tick: snap
+            .cached_policy
+            .as_ref()
+            .filter(|_| snap.cached_policy_identity_matches),
+        requested: snap.mode,
+        now,
+        battery_floor,
+        exe: "",
+        zone: &chrono::Local,
+    };
+    let state = State::of(view.tick, now);
+    let (title, details) = headline(&view, state);
+    anstream::println!("  {title}");
+    for detail in details {
+        anstream::println!("  {detail}");
+    }
+    let (heading, agents) = match view.tick.filter(|_| state != State::Down) {
+        Some(t) => (
+            "agents",
+            agent_list(&t.sessions, t.vscode == Some(true), t.wrappers.unwrap_or(0)),
+        ),
+        None => (
+            "agents seen by a scan just now",
+            agent_list(
+                &snap.activity.rows(),
+                snap.activity.vscode,
+                snap.activity.wrappers,
+            ),
+        ),
+    };
+    if !agents.is_empty() {
+        anstream::println!();
+        anstream::println!("  {heading}");
+        for agent in &agents {
+            anstream::println!("    {} {}", agent.mark.glyph(), agent.text);
+            for (at, helper) in agent.helpers.iter().enumerate() {
+                let joint = if at + 1 == agent.helpers.len() {
+                    '└'
+                } else {
+                    '├'
+                };
+                anstream::println!("        {joint} {helper}");
+            }
+        }
+    }
+    anstream::println!();
+    anstream::println!("  power");
+    let sleep = if snap.hold_engaged {
+        "prevented by Vigil"
+    } else if snap.pmset_disablesleep == 1 {
+        "prevented, but not by Vigil"
+    } else {
+        "allowed"
+    };
+    anstream::println!("    sleep:         {sleep}");
+    anstream::println!("    thermal:       {}", snap.thermal);
+    anstream::println!("    battery:       {}", snap.battery);
+    anstream::println!();
+    anstream::println!("  service");
+    let age = snap.daemon_scan_age_secs.unwrap_or(0);
+    let daemon = match snap.daemon_scan_state {
+        DaemonScanState::Unloaded => "not running".to_string(),
+        DaemonScanState::Starting | DaemonScanState::Pending => "starting".to_string(),
+        DaemonScanState::Missing => "not reporting (try 'vigil reload')".to_string(),
+        DaemonScanState::Stale => format!("not responding (last checked {age}s ago)"),
+        DaemonScanState::Fresh => format!("running, checked {age}s ago"),
+    };
+    anstream::println!("    daemon:        {daemon}");
+    anstream::println!(
+        "    root helper:   {}",
+        if snap.power_helper.launchd_loaded {
+            "loaded"
+        } else {
+            "not loaded"
+        }
+    );
+    anstream::println!(
+        "    keep awake:    {}",
+        match snap.mode {
+            vigil::mode::Mode::Auto => "while agents are working",
+            vigil::mode::Mode::On => "always ('vigil mode auto' to follow agents again)",
+            vigil::mode::Mode::Off => "never ('vigil mode auto' to follow agents again)",
+        }
+    );
+}
+
+/// The evidence behind the summary, in the terms the code uses: what a scan
+/// made just now sees, the daemon's cached policy, and the power state.
+fn render_evidence(snap: &StatusSnapshot) {
     let daemon_pid = match snap.daemon_pid {
         Some(p) => p.to_string(),
         None => "-".to_string(),
@@ -183,15 +288,13 @@ fn render_text(snap: &StatusSnapshot, verbose: bool) {
         "not loaded"
     };
 
-    anstream::println!("vigil status");
-    anstream::println!();
-    anstream::println!("  service");
+    anstream::println!("  evidence: service");
     anstream::println!("    launchd:      {}", yes_no(snap.launchd_loaded));
     anstream::println!("    daemon pid:    {daemon_pid}");
     anstream::println!("    scan:          {scan}");
     anstream::println!("    root helper:   {helper}; responsiveness unchecked");
     anstream::println!();
-    anstream::println!("  activity");
+    anstream::println!("  evidence: a scan made just now");
     anstream::println!(
         "    sessions:      {} working / {} waiting / {} idle / {} unknown",
         snap.activity.working(),
@@ -235,21 +338,19 @@ fn render_text(snap: &StatusSnapshot, verbose: bool) {
         vigil::mode::Mode::Off => anstream::println!("    manual mode:   off (never holding)"),
     }
     anstream::println!();
-    anstream::println!("  power");
+    anstream::println!("  evidence: power");
     anstream::println!("    {}", power_hold_line(snap));
     if let Some(eh) = expected_hold(snap) {
         anstream::println!("    expected hold: {eh}");
     }
-    anstream::println!("    thermal:       {}", snap.thermal);
-    anstream::println!("    battery:       {}", snap.battery);
     anstream::println!("    assertions:    {}", assertions_summary_line(snap));
 
-    if verbose {
+    {
         anstream::println!();
         anstream::println!("  sessions:");
         for session in &snap.activity.sessions {
             anstream::println!(
-                "    {} {}: {} ({}, {}){}",
+                "    {} {}: {} ({}, {}){}{}{}",
                 session.provider,
                 session.id,
                 session.state.as_str(),
@@ -259,6 +360,20 @@ fn render_text(snap: &StatusSnapshot, verbose: bool) {
                     .foreground_wait
                     .as_deref()
                     .map(|wait| format!("; foreground wait={wait}"))
+                    .unwrap_or_default(),
+                session
+                    .project
+                    .as_deref()
+                    .map(|project| format!("; project={project}"))
+                    .unwrap_or_default(),
+                session
+                    .delegated
+                    .as_ref()
+                    .map(|d| format!(
+                        "; delegated by {} session {}",
+                        d.by.as_deref().unwrap_or("an unknown agent"),
+                        d.session
+                    ))
                     .unwrap_or_default(),
             );
         }
@@ -294,11 +409,6 @@ fn render_text(snap: &StatusSnapshot, verbose: bool) {
         anstream::println!();
         anstream::println!("  power assertions:");
         render_assertion_rows(snap);
-    } else {
-        anstream::println!();
-        anstream::println!(
-            "  detail: use 'vigil status --verbose' for session evidence, provider paths and assertion rows"
-        );
     }
 }
 

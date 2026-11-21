@@ -6,7 +6,6 @@ This directory contains project-local visuals used by the root README.
 | --- | --- | --- |
 | `vigil-hero.png` | Generated with Codex built-in image generation, then copied into this repo. | Raster README hero. No embedded text, logos, or remote dependency. |
 | `vigil-mark.svg` | Hand-authored SVG. | Scalable project mark for README and future docs. |
-| `vigil-status.svg` | Hand-authored SVG. | Deterministic status preview; labels stay crisp on GitHub. |
 | `vigil-architecture.svg` | Hand-authored SVG. | High-level architecture overview for README/docs. |
 
 Hero generation prompt:

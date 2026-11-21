@@ -1,16 +1,28 @@
-//! The SwiftBar menu-bar plugin: a two-line shim that execs `vigil menubar`.
+//! The SwiftBar menu-bar plugin: a shim that execs `vigil menubar --stream`.
 //!
 //! SwiftBar is optional. `vigil setup` writes the shim only when SwiftBar has a
 //! plugin folder configured; `vigil uninstall` removes it. All menu logic lives
-//! in `vigil menubar` — the shim exists because SwiftBar runs files, and takes
-//! the refresh interval from the file name (`vigil.5s.sh` → every 5 seconds).
+//! in `vigil menubar` — the shim exists because SwiftBar runs files. It is a
+//! streamable plugin: SwiftBar starts it once and it prints the menu whenever
+//! that changes. SwiftBar ignores the interval in the name of a streamable
+//! plugin and does not restart one that exits; a refresh does (measured on
+//! 2.1.1), so [`refresh`] follows every reinstall.
+//!
+//! SwiftBar decides a plugin's type when it first sees the file. Rewritten in
+//! place from a standard plugin to a streamable one, the file kept its 5-second
+//! schedule and SwiftBar started a never-ending stream on every run: 20
+//! processes in 95 seconds (measured 2026-11-21). So the streamable shim has
+//! its own file name, and installing it removes the standard one.
 
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// `{name}.{interval}.{ext}` — SwiftBar reads the refresh interval from here.
-pub const PLUGIN_FILE: &str = "vigil.5s.sh";
+/// `{name}.{interval}.{ext}`. The interval is unused by a streamable plugin;
+/// a day bounds the damage if SwiftBar ever ran this as a standard one.
+pub const PLUGIN_FILE: &str = "vigil.1d.sh";
+/// The standard plugin written before the menu streamed.
+const STANDARD_PLUGIN_FILE: &str = "vigil.5s.sh";
 
 /// SwiftBar's configured plugin folder, or `None` when SwiftBar is not set up.
 /// `VIGIL_SWIFTBAR_PLUGIN_DIR` overrides the lookup (empty = not configured).
@@ -38,18 +50,39 @@ pub fn render_plugin(vigil_bin: &str) -> String {
          # <xbar.title>Vigil</xbar.title>\n\
          # <xbar.desc>Sleep-hold state and manual mode for Vigil.</xbar.desc>\n\
          # <xbar.author.github>thangaram611</xbar.author.github>\n\
+         # <swiftbar.type>streamable</swiftbar.type>\n\
          # <swiftbar.hideAbout>true</swiftbar.hideAbout>\n\
          # <swiftbar.hideRunInTerminal>true</swiftbar.hideRunInTerminal>\n\
          # <swiftbar.hideLastUpdated>true</swiftbar.hideLastUpdated>\n\
          # <swiftbar.hideDisablePlugin>true</swiftbar.hideDisablePlugin>\n\
          # <swiftbar.hideSwiftBar>true</swiftbar.hideSwiftBar>\n\
-         exec '{}' menubar\n",
+         exec '{}' menubar --stream\n",
         vigil_bin.replace('\'', "'\\''"),
     )
 }
 
+/// Ask SwiftBar to restart the plugin, so the stream runs the binary and shim
+/// just installed. Does nothing when SwiftBar is not running.
+pub fn refresh() {
+    let _ = std::process::Command::new("/usr/bin/open")
+        .args([
+            "-g",
+            &format!("swiftbar://refreshplugin?name={PLUGIN_FILE}"),
+        ])
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Whether a shim of either generation is in `dir`.
+pub fn installed(dir: &Path) -> bool {
+    [PLUGIN_FILE, STANDARD_PLUGIN_FILE]
+        .iter()
+        .any(|name| dir.join(name).is_file())
+}
+
 /// Write the executable shim into `dir`, replacing any previous one.
 pub fn install(dir: &Path, vigil_bin: &str) -> io::Result<PathBuf> {
+    remove_file(&dir.join(STANDARD_PLUGIN_FILE))?;
     let plugin = dir.join(PLUGIN_FILE);
     std::fs::write(&plugin, render_plugin(vigil_bin))?;
     std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755))?;
@@ -58,7 +91,12 @@ pub fn install(dir: &Path, vigil_bin: &str) -> io::Result<PathBuf> {
 
 /// Remove the shim from `dir`. `Ok(false)` when there was none.
 pub fn remove(dir: &Path) -> io::Result<bool> {
-    match std::fs::remove_file(dir.join(PLUGIN_FILE)) {
+    let standard = remove_file(&dir.join(STANDARD_PLUGIN_FILE))?;
+    Ok(remove_file(&dir.join(PLUGIN_FILE))? || standard)
+}
+
+fn remove_file(path: &Path) -> io::Result<bool> {
+    match std::fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -73,10 +111,13 @@ mod tests {
     fn shim_execs_the_given_binary_and_survives_quotes_and_spaces() {
         let body = render_plugin("/Users/x/Library/Application Support/vigil/bin/vigil");
         assert!(body.starts_with("#!/bin/sh\n"));
+        assert!(body.contains("\n# <swiftbar.type>streamable</swiftbar.type>\n"));
+        assert!(body.ends_with(
+            "exec '/Users/x/Library/Application Support/vigil/bin/vigil' menubar --stream\n"
+        ));
         assert!(
-            body.ends_with("exec '/Users/x/Library/Application Support/vigil/bin/vigil' menubar\n")
+            render_plugin("/o'dd/vigil").ends_with("exec '/o'\\''dd/vigil' menubar --stream\n")
         );
-        assert!(render_plugin("/o'dd/vigil").ends_with("exec '/o'\\''dd/vigil' menubar\n"));
     }
 
     #[test]
@@ -97,6 +138,28 @@ mod tests {
     }
 
     #[test]
+    fn the_streamable_shim_never_shares_a_file_with_the_standard_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let standard = dir.path().join(STANDARD_PLUGIN_FILE);
+        assert!(!installed(dir.path()));
+        std::fs::write(&standard, "#!/bin/sh\nexec vigil menubar\n").unwrap();
+        assert!(
+            installed(dir.path()),
+            "an earlier setup counts as installed"
+        );
+        let plugin = install(dir.path(), "/bin/vigil").unwrap();
+        assert_ne!(plugin, standard);
+        assert!(!standard.exists(), "left behind, SwiftBar would run both");
+        assert!(installed(dir.path()));
+        // Uninstall clears whichever generation is there.
+        std::fs::write(&standard, "").unwrap();
+        assert!(remove(dir.path()).unwrap());
+        assert!(!installed(dir.path()));
+        std::fs::write(&standard, "").unwrap();
+        assert!(remove(dir.path()).unwrap());
+    }
+
+    #[test]
     fn the_shim_runs_and_forwards_to_menubar() {
         // A stand-in `vigil` that echoes its argv proves the shim is valid sh.
         let dir = tempfile::tempdir().unwrap();
@@ -105,6 +168,9 @@ mod tests {
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let plugin = install(dir.path(), fake.to_str().unwrap()).unwrap();
         let out = std::process::Command::new(&plugin).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "got:menubar\n");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "got:menubar --stream\n"
+        );
     }
 }

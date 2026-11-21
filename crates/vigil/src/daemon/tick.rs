@@ -7,6 +7,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use crate::activity::AgentRow;
 use crate::mode::Mode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +37,12 @@ pub struct TickSnapshot {
     pub battery_cut: bool,
     pub cooling: bool,
     pub mode: Mode,
+    /// When `engaged` last changed. `None` until this daemon has seen a change.
+    pub changed_at: Option<i64>,
+    pub on_battery: Option<bool>,
+    pub battery_pct: Option<u32>,
+    /// The agents as the menu lists them: a tree, not the flat session count.
+    pub sessions: Vec<AgentRow>,
 }
 
 impl Default for TickSnapshot {
@@ -64,6 +71,10 @@ impl Default for TickSnapshot {
             battery_cut: false,
             cooling: false,
             mode: Mode::Auto,
+            changed_at: None,
+            on_battery: None,
+            battery_pct: None,
+            sessions: Vec::new(),
         }
     }
 }
@@ -139,6 +150,9 @@ const V2_KEYS: [&str; 23] = [
     "cooling",
     "mode",
 ];
+/// What the menu shows beyond policy. Written together; a version 2 tick from
+/// a daemon that predates them reads with all four unknown.
+const DISPLAY_KEYS: [&str; 4] = ["changed_at", "on_battery", "battery_pct", "sessions"];
 
 /// Render in a fixed key order. `unknown` is reserved for legacy/missing data.
 pub fn render(t: &TickSnapshot) -> String {
@@ -161,8 +175,19 @@ pub fn render(t: &TickSnapshot) -> String {
         v.map(|v| v.to_string())
             .unwrap_or_else(|| "unknown".to_string())
     };
+    let known = |v: Option<i64>| {
+        v.map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    };
+    let display = format!(
+        "changed_at={}\non_battery={}\nbattery_pct={}\nsessions={}\n",
+        known(t.changed_at),
+        known(t.on_battery.map(i64::from)),
+        known(t.battery_pct.map(i64::from)),
+        serde_json::to_string(&t.sessions).unwrap_or_else(|_| "[]".into()),
+    );
     format!(
-        "version=2\npid={}\ndaemon_start={}\nupdated_at={}\ntick_secs={}\nevaluation_sequence={}\nrefcount_active={}\nworking={}\nwaiting={}\nidle={}\nunknown={}\ndetected_hosts={}\nwrappers={}\nuncertain={}\nvscode={}\ngrace_remaining={}\nrefresh_token={}\n{policy}",
+        "version=2\npid={}\ndaemon_start={}\nupdated_at={}\ntick_secs={}\nevaluation_sequence={}\nrefcount_active={}\nworking={}\nwaiting={}\nidle={}\nunknown={}\ndetected_hosts={}\nwrappers={}\nuncertain={}\nvscode={}\ngrace_remaining={}\nrefresh_token={}\n{policy}{display}",
         t.pid,
         t.daemon_start
             .map(|v| v.to_string())
@@ -200,7 +225,11 @@ pub fn parse(text: &str) -> Option<TickSnapshot> {
         _ => return None,
     };
     let keys: &[&str] = if version == 1 { &LEGACY_KEYS } else { &V2_KEYS };
-    if fields.len() != keys.len() || keys.iter().any(|key| !fields.contains_key(key)) {
+    let display = version == 2 && fields.len() == keys.len() + DISPLAY_KEYS.len();
+    if !(display || fields.len() == keys.len())
+        || keys.iter().any(|key| !fields.contains_key(key))
+        || (display && DISPLAY_KEYS.iter().any(|key| !fields.contains_key(key)))
+    {
         return None;
     }
     let field = |key: &str| fields.get(key).copied();
@@ -261,6 +290,24 @@ pub fn parse(text: &str) -> Option<TickSnapshot> {
             _ => return None,
         };
     }
+    if display {
+        let known = |key: &str| match field(key)? {
+            "unknown" => Some(None),
+            s => Some(Some(s.parse::<i64>().ok()?)),
+        };
+        t.changed_at = known("changed_at")?;
+        t.on_battery = match known("on_battery")? {
+            None => None,
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            Some(_) => return None,
+        };
+        t.battery_pct = match known("battery_pct")? {
+            None => None,
+            Some(pct) => Some(u32::try_from(pct).ok()?),
+        };
+        t.sessions = serde_json::from_str(field("sessions")?).ok()?;
+    }
     Some(t)
 }
 
@@ -292,6 +339,7 @@ pub fn write_tick(tick_file: &Path, t: &TickSnapshot) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::activity::{Helper, State};
     fn sample() -> TickSnapshot {
         TickSnapshot {
             pid: 4242,
@@ -308,9 +356,43 @@ mod tests {
 
     #[test]
     fn v2_bytes_exact_and_round_trip() {
-        let want = "version=2\npid=4242\ndaemon_start=1699999999\nupdated_at=1700000000\ntick_secs=5\nevaluation_sequence=7\nrefcount_active=2\nworking=2\nwaiting=0\nidle=0\nunknown=0\ndetected_hosts=0\nwrappers=0\nuncertain=0\nvscode=0\ngrace_remaining=0\nrefresh_token=-\ndesired_hold=1\nengaged=1\nthermal_cut=0\nbattery_cut=0\ncooling=0\nmode=auto\n";
+        let want = "version=2\npid=4242\ndaemon_start=1699999999\nupdated_at=1700000000\ntick_secs=5\nevaluation_sequence=7\nrefcount_active=2\nworking=2\nwaiting=0\nidle=0\nunknown=0\ndetected_hosts=0\nwrappers=0\nuncertain=0\nvscode=0\ngrace_remaining=0\nrefresh_token=-\ndesired_hold=1\nengaged=1\nthermal_cut=0\nbattery_cut=0\ncooling=0\nmode=auto\nchanged_at=unknown\non_battery=unknown\nbattery_pct=unknown\nsessions=[]\n";
         assert_eq!(render(&sample()), want);
         assert_eq!(parse(want), Some(sample()));
+    }
+
+    #[test]
+    fn display_keys_round_trip_and_a_tick_without_them_still_reads() {
+        let t = TickSnapshot {
+            changed_at: Some(1_699_990_000),
+            on_battery: Some(true),
+            battery_pct: Some(64),
+            sessions: vec![AgentRow {
+                provider: "claude".into(),
+                // A value may hold the separators the line format uses.
+                project: Some("a=b\nc".into()),
+                state: State::Working,
+                delegated_by: None,
+                uncertain: false,
+                helpers: vec![Helper {
+                    provider: Some("codex".into()),
+                    label: "atlas-api".into(),
+                }],
+            }],
+            ..sample()
+        };
+        let body = render(&t);
+        assert!(body.ends_with(
+            "changed_at=1699990000\non_battery=1\nbattery_pct=64\nsessions=[{\"provider\":\"claude\",\"project\":\"a=b\\nc\",\"state\":\"working\",\"delegated_by\":null,\"uncertain\":false,\"helpers\":[{\"provider\":\"codex\",\"label\":\"atlas-api\"}]}]\n"
+        ));
+        assert_eq!(parse(&body), Some(t));
+        let older = render(&sample());
+        let older = older.split("changed_at=").next().unwrap();
+        assert_eq!(parse(older), Some(sample()));
+        // All four or none: a partial set is not a tick this code wrote.
+        assert!(parse(&format!("{older}changed_at=unknown\n")).is_none());
+        assert!(parse(&body.replace("on_battery=1", "on_battery=2")).is_none());
+        assert!(parse(&body.replace("sessions=[", "sessions=[x")).is_none());
     }
 
     #[test]
