@@ -203,9 +203,9 @@ The menu-bar item is a [SwiftBar](https://github.com/swiftbar/SwiftBar) plugin. 
  On battery · 64% · sleep is allowed below 20%
  ─────────────────────────────────────────
  Keep this Mac awake
- ✓ While agents are working
-   Always
-   Never
+ While agents are working ✓
+ Always
+ Never
 ```
 
 ```bash

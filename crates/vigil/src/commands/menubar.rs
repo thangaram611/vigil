@@ -13,8 +13,8 @@
 //!
 //! Output follows the SwiftBar plugin format: the first line is the title,
 //! `---` separates sections, and `key=value` pairs after ` | ` are line
-//! parameters (`color` = `light,dark`, `checked`, `bash`/`paramN`/`terminal`/
-//! `refresh` for actions).
+//! parameters (`color` = `light,dark`, `bash`/`paramN`/`terminal`/`refresh` for
+//! actions).
 //!
 //! Two ways to draw an SF Symbol, and they are not interchangeable. The title
 //! uses `sfimage`, which the menu bar tints as its own. A menu line names the
@@ -494,10 +494,16 @@ where
         ("Always", Mode::On),
         ("Never", Mode::Off),
     ] {
+        // The mark follows the words. A native check (`checked=true`) makes
+        // macOS reserve a column down the left of the whole menu for it.
+        let chosen = if m == v.requested {
+            format!(" :checkmark: | sfcolor={INK}")
+        } else {
+            " |".to_string()
+        };
         let _ = writeln!(
             o,
-            "{label} | checked={} bash=\"{exe}\" param0=mode param1={} terminal=false refresh=true",
-            m == v.requested,
+            "{label}{chosen} bash=\"{exe}\" param0=mode param1={} terminal=false refresh=true",
             m.as_str(),
         );
     }
@@ -780,9 +786,9 @@ mod tests {
             :battery.75percent: On battery · 64% · sleep is allowed below 20% | sfcolor=#6E6E73,#98989D color=#6E6E73,#98989D\n\
             ---\n\
             Keep this Mac awake | size=12 color=#6E6E73,#98989D\n\
-            While agents are working | checked=true bash=\"/a b/vigil\" param0=mode param1=auto terminal=false refresh=true\n\
-            Always | checked=false bash=\"/a b/vigil\" param0=mode param1=on terminal=false refresh=true\n\
-            Never | checked=false bash=\"/a b/vigil\" param0=mode param1=off terminal=false refresh=true\n\
+            While agents are working :checkmark: | sfcolor=#1D1D1F,#F5F5F7 bash=\"/a b/vigil\" param0=mode param1=auto terminal=false refresh=true\n\
+            Always | bash=\"/a b/vigil\" param0=mode param1=on terminal=false refresh=true\n\
+            Never | bash=\"/a b/vigil\" param0=mode param1=off terminal=false refresh=true\n\
             ---\n\
             Check again | bash=\"/a b/vigil\" param0=refresh terminal=false refresh=true\n\
             Details… | bash=\"/a b/vigil\" param0=status terminal=true\n\
@@ -916,7 +922,7 @@ mod tests {
         let m = menu(Some(&always), Mode::On);
         assert_eq!(title(&m), "Always | sfimage=eye.fill");
         assert_eq!(top(&m), ["Staying awake", "You chose Always"]);
-        assert!(m.contains("Always | checked=true"), "{m}");
+        assert!(m.contains("Always :checkmark: | sfcolor="), "{m}");
 
         let never = TickSnapshot {
             mode: Mode::Off,
@@ -948,11 +954,9 @@ mod tests {
         // The tick still says auto; the mode file already says on.
         let m = menu(Some(&tick()), Mode::On);
         assert!(title(&m).starts_with("Always | sfimage="), "{m}");
-        assert!(m.contains("Always | checked=true"), "{m}");
-        assert!(
-            m.contains("While agents are working | checked=false"),
-            "{m}"
-        );
+        assert!(m.contains("Always :checkmark: | sfcolor="), "{m}");
+        assert!(m.contains("While agents are working | bash="), "{m}");
+        assert!(!m.contains("checked="), "no native check, no gutter");
     }
 
     #[test]

@@ -33,6 +33,8 @@ lives in `git log`; scope lives in [`ROADMAP.md`](./ROADMAP.md).
   message runs again, recorded as a `SendMessage` result rather than a launch.
   It was neither counted nor shown, and its completion marked the session
   unreadable from then on.
+- The mode's check mark follows its text. The native check made macOS reserve
+  a column down the left of the whole menu.
 - The tick gains `changed_at`, `on_battery`, `battery_pct` and `sessions`.
   Session rows carry `project`, `delegated` and `subagents` in status JSON too.
 - The engage log line names every source of the demand (`because=`).
