@@ -1,11 +1,14 @@
-//! `vigil uninstall` — remove the daemon + helper + state (§4.2). LOGS PRESERVED.
+//! `vigil uninstall` — remove everything Vigil installed (§4.2).
 //!
 //! Accepts ONLY `--yes`/`--non-interactive` (everything else → usage die). Same
-//! three guards as setup. 5 ordered steps: stop → full_release (best-effort) →
-//! rm LaunchAgent plist → remove privileged helper + newsyslog + legacy sudoers →
-//! clear state (rm baseline + rm -rf install dir). `~/Library/Logs/vigil` is
-//! NEVER removed. When run in a TTY without `--yes`, a single destructive confirm
-//! gates the whole flow.
+//! three guards as setup, plus the log dir. 5 ordered steps: stop (and quit
+//! SwiftBar) → full_release (best-effort) → rm LaunchAgent plist → remove
+//! privileged helper + newsyslog + legacy sudoers → clear local files (rm
+//! baseline, rm -rf install dir, the menu-bar plugin and SwiftBar's folders for
+//! it, logs, config, PATH symlink). SwiftBar itself stays installed. What macOS
+//! records on its own (launchd enable overrides, Login Items, privacy grants)
+//! has no per-item remover and is named in the outro. When run in a TTY without
+//! `--yes`, a single destructive confirm gates the whole flow.
 
 use std::ffi::OsString;
 
@@ -43,6 +46,9 @@ pub fn run(args: Vec<OsString>) -> ! {
     if let Err(e) = super::assert_vigil_tree_path("install dir", &cfg.install_dir) {
         die(&e);
     }
+    if let Err(e) = super::assert_vigil_tree_path("log dir", &cfg.log_dir) {
+        die(&e);
+    }
 
     // The clack-style UI, bound once to the interactive gate (see setup.rs).
     let ui = Tui::new(interactive(yes));
@@ -60,7 +66,7 @@ pub fn run(args: Vec<OsString>) -> ! {
     // interactive(yes) && !confirm` short-circuit explicitly.
     if ui.is_interactive()
         && !ui.confirm(
-            "Uninstall vigil? Removes the daemon, privileged helper, and local state (logs preserved).",
+            "Uninstall vigil? Removes everything it installed, logs and settings included.",
             false,
         )
     {
@@ -88,6 +94,12 @@ pub fn run(args: Vec<OsString>) -> ! {
             &format!("launchd: stop best-effort failed: {e}"),
             &format!("  launchd: stop best-effort failed: {e}"),
         ),
+    }
+    // The menu goes with Vigil, before its plugin does. SwiftBar stays installed.
+    let swiftbar = vigil::swiftbar::plugin_dir().filter(|dir| vigil::swiftbar::installed(dir));
+    if swiftbar.is_some() {
+        vigil::swiftbar::quit();
+        pb.detail("menu bar: SwiftBar quit", "  menu bar: SwiftBar quit");
     }
     pb.done("user LaunchAgent stopped");
 
@@ -175,9 +187,10 @@ pub fn run(args: Vec<OsString>) -> ! {
     }
     pb.done("privileged helper removed");
 
-    // 5. clear local state (rm baseline + rm -rf install dir). LOGS PRESERVED.
+    // 5. clear local files: state, install dir, menu-bar plugin, logs, config,
+    //    PATH symlink.
     ui.rail_space();
-    let pb = ui.step("clearing local state", "  5. clearing local state");
+    let pb = ui.step("clearing local files", "  5. clearing local files");
     if std::path::Path::new(&cfg.baseline_file).is_file() {
         let _ = std::fs::remove_file(&cfg.baseline_file);
         pb.detail("baseline state: removed", "     baseline state: removed");
@@ -199,25 +212,64 @@ pub fn run(args: Vec<OsString>) -> ! {
             &format!("     install dir: already absent {}", cfg.install_dir),
         );
     }
-    if let Some(dir) = vigil::swiftbar::plugin_dir()
-        && let Ok(true) = vigil::swiftbar::remove(&dir)
-    {
-        pb.detail("menu bar plugin: removed", "     menu bar plugin: removed");
+    if let Some(dir) = &swiftbar {
+        let home = std::env::var_os("HOME").unwrap_or_default();
+        let line =
+            match vigil::swiftbar::remove(dir, &vigil::swiftbar::support_roots(home.as_ref())) {
+                Ok(_) => "menu bar plugin: removed".to_string(),
+                Err(e) => format!("menu bar plugin: could not remove all of it ({e})"),
+            };
+        pb.detail(&line, &format!("     {line}"));
     }
-    // The `vigil` PATH symlink points at your repo dev build (not the install
-    // dir), so it survives uninstall — leave it so `vigil setup` can reinstall.
-    pb.done("local state cleared");
+    let removed = |what: &str, path: &str, result: std::io::Result<()>| {
+        let line = match result {
+            Ok(()) => format!("{what}: removed {path}"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                format!("{what}: already absent {path}")
+            }
+            Err(e) => format!("{what}: could not remove {path} ({e})"),
+        };
+        pb.detail(&line, &format!("     {line}"));
+    };
+    removed("logs", &cfg.log_dir, std::fs::remove_dir_all(&cfg.log_dir));
+    let config = std::fs::remove_file(&cfg.config_file);
+    if config.is_ok()
+        && let Some(parent) = std::path::Path::new(&cfg.config_file).parent()
+    {
+        // Its folder too, if nothing else is in it.
+        let _ = std::fs::remove_dir(parent);
+    }
+    removed("config", &cfg.config_file, config);
+    // The PATH symlink setup made; a real file there is not ours.
+    let link = super::bin_link_path();
+    if super::remove_managed_symlink(&link) {
+        pb.detail(
+            &format!("PATH symlink: removed {link}"),
+            &format!("     PATH symlink: removed {link}"),
+        );
+    }
+    pb.done("local files cleared");
 
     // Outro: rail bottom (interactive) or the verbatim plain completion lines.
+    // macOS keeps its own records of Vigil, and has no per-item remover for them.
+    let left = [
+        swiftbar.map(|_| "SwiftBar is still installed: brew uninstall --cask swiftbar"),
+        Some(
+            "macOS keeps its own launchd and Login Items records of Vigil; they name files that are gone",
+        ),
+        Some(
+            "an Input Monitoring or Accessibility grant for vigil-lock-helper stays \
+             listed in System Settings → Privacy & Security until you remove it",
+        ),
+    ];
     if ui.is_interactive() {
         ui.outro("vigil: uninstall complete");
-        // LOGS ARE NEVER REMOVED.
-        anstream::println!("  logs preserved: {}", cfg.log_dir);
     } else {
         anstream::println!();
         anstream::println!("vigil: uninstall complete");
-        // LOGS ARE NEVER REMOVED.
-        anstream::println!("  logs preserved: {}", cfg.log_dir);
+    }
+    for line in left.into_iter().flatten() {
+        anstream::println!("  {line}");
     }
     std::process::exit(0);
 }

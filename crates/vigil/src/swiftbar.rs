@@ -135,10 +135,49 @@ pub fn install(dir: &Path, vigil_bin: &str) -> io::Result<PathBuf> {
     Ok(plugin)
 }
 
-/// Remove the shim from `dir`. `Ok(false)` when there was none.
-pub fn remove(dir: &Path) -> io::Result<bool> {
+/// The folders SwiftBar 2.1.1 makes for each plugin it runs, a cache and a
+/// data folder, under these roots in `home`. It never removes them.
+pub fn support_roots(home: &Path) -> [PathBuf; 2] {
+    [
+        home.join("Library/Caches/com.ameba.SwiftBar/Plugins"),
+        home.join("Library/Application Support/SwiftBar/Plugins"),
+    ]
+}
+
+/// Remove the shim from `dir`, and the folders SwiftBar keeps for either
+/// generation under `roots` ([`support_roots`]). `Ok(false)` when there was no
+/// shim.
+pub fn remove(dir: &Path, roots: &[PathBuf]) -> io::Result<bool> {
     let standard = remove_file(&dir.join(STANDARD_PLUGIN_FILE))?;
-    Ok(remove_file(&dir.join(PLUGIN_FILE))? || standard)
+    let removed = remove_file(&dir.join(PLUGIN_FILE))? || standard;
+    for name in [PLUGIN_FILE, STANDARD_PLUGIN_FILE] {
+        // A streamable plugin's id is its file name; a standard one's is its
+        // full path, so its folders nest under the root.
+        let full = dir.join(name);
+        let ids = [Path::new(name), full.strip_prefix("/").unwrap_or(&full)];
+        for root in roots {
+            for id in ids {
+                forget(root, &root.join(id))?;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Remove `folder`, then each parent it leaves empty, up to `root`. Only a
+/// folder: where the plugin folder is the data root, the shim sits at the
+/// streamable id.
+fn forget(root: &Path, folder: &Path) -> io::Result<()> {
+    if !folder.is_dir() {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(folder)?;
+    for parent in folder.ancestors().skip(1) {
+        if parent == root || !parent.starts_with(root) || std::fs::remove_dir(parent).is_err() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn remove_file(path: &Path) -> io::Result<bool> {
@@ -179,8 +218,8 @@ mod tests {
                 .unwrap()
                 .contains("'/other/vigil'")
         );
-        assert!(remove(dir.path()).unwrap());
-        assert!(!remove(dir.path()).unwrap(), "already gone");
+        assert!(remove(dir.path(), &[]).unwrap());
+        assert!(!remove(dir.path(), &[]).unwrap(), "already gone");
     }
 
     #[test]
@@ -199,10 +238,54 @@ mod tests {
         assert!(installed(dir.path()));
         // Uninstall clears whichever generation is there.
         std::fs::write(&standard, "").unwrap();
-        assert!(remove(dir.path()).unwrap());
+        assert!(remove(dir.path(), &[]).unwrap());
         assert!(!installed(dir.path()));
         std::fs::write(&standard, "").unwrap();
-        assert!(remove(dir.path()).unwrap());
+        assert!(remove(dir.path(), &[]).unwrap());
+    }
+
+    #[test]
+    fn remove_takes_the_folders_swiftbar_keeps_for_the_plugin() {
+        // As on this Mac: the plugin folder is SwiftBar's data root itself.
+        let home = tempfile::tempdir().unwrap();
+        let roots = support_roots(home.path());
+        let plugins = roots[1].clone();
+        std::fs::create_dir_all(&roots[0]).unwrap();
+        std::fs::create_dir_all(&plugins).unwrap();
+        install(&plugins, "/bin/vigil").unwrap();
+        // SwiftBar names a streamable plugin's folders by its file name and a
+        // standard one's by its full path.
+        let nested =
+            |root: &Path, name: &str| root.join(plugins.strip_prefix("/").unwrap()).join(name);
+        std::fs::create_dir_all(roots[0].join(PLUGIN_FILE)).unwrap();
+        for root in &roots {
+            std::fs::create_dir_all(nested(root, STANDARD_PLUGIN_FILE)).unwrap();
+        }
+        let others = [
+            roots[0].join("other.1m.sh"),
+            nested(&roots[0], "other.5s.sh"),
+        ];
+        for other in &others {
+            std::fs::create_dir_all(other).unwrap();
+        }
+
+        assert!(remove(&plugins, &roots).unwrap());
+        assert!(!installed(&plugins));
+        assert!(!roots[0].join(PLUGIN_FILE).exists());
+        for root in &roots {
+            assert!(!nested(root, STANDARD_PLUGIN_FILE).exists());
+            assert!(root.is_dir(), "SwiftBar's own folder stays");
+        }
+        let top = plugins
+            .strip_prefix("/")
+            .unwrap()
+            .components()
+            .next()
+            .unwrap();
+        assert!(!plugins.join(top).exists(), "empty parents are pruned");
+        for other in &others {
+            assert!(other.is_dir(), "another plugin's folder stays: {other:?}");
+        }
     }
 
     #[test]

@@ -37,6 +37,11 @@ lives in `git log`; scope lives in [`ROADMAP.md`](./ROADMAP.md).
   **Quit Vigil**, quit SwiftBar as well; `vigil start` opens it again. The
   menu used to stay up saying Vigil was not running, and SwiftBar shows its
   own icon once no plugin is visible, so hiding the item alone was not enough.
+- **`vigil uninstall` removes everything Vigil installed.** Logs,
+  `~/.config/vigil`, the `~/.local/bin/vigil` symlink and the folders SwiftBar
+  keeps for the plugin now go too, and SwiftBar is quit. The app stays
+  installed. The outro names what macOS keeps: launchd and Login Items records,
+  and the lock helper's privacy grants.
 - The mode's check mark follows its text. The native check made macOS reserve
   a column down the left of the whole menu.
 - The tick gains `changed_at`, `on_battery`, `battery_pct` and `sessions`.

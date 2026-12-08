@@ -237,6 +237,13 @@ fn refresh_managed_symlink(dir: &str, link: &str, target: &str) -> (bool, String
     }
 }
 
+/// Remove the managed symlink at `link`; a non-symlink file there is not ours
+/// and stays. True iff a symlink was removed.
+fn remove_managed_symlink(link: &str) -> bool {
+    std::fs::symlink_metadata(link).is_ok_and(|meta| meta.file_type().is_symlink())
+        && std::fs::remove_file(link).is_ok()
+}
+
 /// Symlink the freshly-built dev `vigil` (`target`) onto `PATH` (best-effort; a
 /// failure here never fails the install). Prints a hint if `bin_link_dir` is not
 /// on `PATH`.
@@ -538,6 +545,23 @@ mod tests {
         let (relinked, _) = refresh_managed_symlink(dir_s, link_s, target_s);
         assert!(relinked);
         assert_eq!(std::fs::read_link(&link).unwrap(), target);
+    }
+
+    #[test]
+    fn uninstall_removes_the_managed_symlink_but_never_a_real_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("vigil");
+        std::os::unix::fs::symlink("/x/target/release/vigil", &link).unwrap();
+        assert!(remove_managed_symlink(link.to_str().unwrap()));
+        assert!(std::fs::symlink_metadata(&link).is_err(), "link removed");
+        assert!(
+            !remove_managed_symlink(link.to_str().unwrap()),
+            "already gone"
+        );
+
+        std::fs::write(&link, b"a real user binary").unwrap();
+        assert!(!remove_managed_symlink(link.to_str().unwrap()));
+        assert_eq!(std::fs::read(&link).unwrap(), b"a real user binary");
     }
 
     #[test]

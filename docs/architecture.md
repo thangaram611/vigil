@@ -258,7 +258,10 @@ plugin item is visible, so hiding Vigil's item would only swap icons. `start`,
 `setup` and `reload` launch SwiftBar when it is not running and refresh the
 plugin when it is: a `swiftbar://` URL does not launch SwiftBar (2.1.1, macOS
 27), and SwiftBar answers a reopen of a running copy with its menu-bar recovery
-alert on macOS 26 and later.
+alert on macOS 26 and later. `uninstall` quits SwiftBar too, removes the shim,
+and removes the cache and data folders SwiftBar makes for each plugin and never
+removes: named by file name for a streamable plugin and by full path for a
+standard one, so the old `vigil.5s.sh` left folders nested under both roots.
 
 Menu lines name their SF Symbol in the text (`:circle.fill:`) and tint it with
 `sfcolor`; only the title uses `sfimage`. SwiftBar applies `sfcolor` to symbols
@@ -356,8 +359,9 @@ way to sleep-enabled on the next quiet window — do one of:
   other sleep-prevention tool, or intentionally reset `SleepDisabled` as an admin
   outside Vigil. The next vigil engage will then capture `0`, and the next release
   will go back to `0`.
-- `vigil uninstall && vigil setup` — uninstall restores baseline and clears
-  state; setup starts fresh.
+- `vigil uninstall && ./target/release/vigil setup` — uninstall restores
+  baseline and removes everything, the PATH symlink included; setup starts
+  fresh.
 
 If another tool (Amphetamine, an open `caffeinate` shell, etc.) is the *reason*
 `SleepDisabled=1` keeps coming back, Vigil cannot fix that — the other tool will

@@ -118,7 +118,9 @@ vigil reload
 vigil uninstall
 ```
 
-`vigil uninstall` removes the helper, newsyslog entry, LaunchAgent, menu-bar plugin, install state, and runtime state. Logs under `~/Library/Logs/vigil` are preserved, and the `~/.local/bin/vigil` symlink is left in place so setup can reinstall from the checkout.
+`vigil uninstall` removes everything Vigil installed: the helper, newsyslog entry, LaunchAgent, install and runtime state, logs under `~/Library/Logs/vigil`, `~/.config/vigil`, the `~/.local/bin/vigil` symlink, and the menu-bar plugin with the folders SwiftBar keeps for it. It quits SwiftBar but leaves the app installed (`brew uninstall --cask swiftbar` removes it). To reinstall, run `./target/release/vigil setup` from the checkout.
+
+macOS keeps a few records of its own that no command removes one by one: launchd's enable overrides, Login Items records, and any Input Monitoring or Accessibility grant for `vigil-lock-helper`, which you can remove in System Settings → Privacy & Security.
 
 ## Daily Use
 
