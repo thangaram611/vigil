@@ -251,6 +251,15 @@ rewritten in place as streamable, was still run every 5 seconds and each run
 never ended. The streamable shim is therefore a new file, `vigil.1d.sh`, and
 installing it removes the old one.
 
+The menu lives as long as Vigil does. `stop`, which the menu's **Quit Vigil**
+runs, quits SwiftBar with SIGTERM once its own output is written (a quit Apple
+Event would need Automation consent). SwiftBar shows its own icon once no
+plugin item is visible, so hiding Vigil's item would only swap icons. `start`,
+`setup` and `reload` launch SwiftBar when it is not running and refresh the
+plugin when it is: a `swiftbar://` URL does not launch SwiftBar (2.1.1, macOS
+27), and SwiftBar answers a reopen of a running copy with its menu-bar recovery
+alert on macOS 26 and later.
+
 Menu lines name their SF Symbol in the text (`:circle.fill:`) and tint it with
 `sfcolor`; only the title uses `sfimage`. SwiftBar applies `sfcolor` to symbols
 in text alone, and a line it patches in place loses an `sfimage` (2.1.1 on

@@ -153,7 +153,9 @@ pub fn run(args: Vec<OsString>) -> ! {
             "  5. restarting menu bar plugin",
         );
         match installed {
-            Ok(_) => vigil::swiftbar::refresh(),
+            Ok(_) => {
+                vigil::swiftbar::show();
+            }
             Err(e) => die(&format!("could not write the SwiftBar plugin: {e}")),
         }
         pb.done("menu bar plugin restarted");

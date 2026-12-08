@@ -33,6 +33,10 @@ lives in `git log`; scope lives in [`ROADMAP.md`](./ROADMAP.md).
   message runs again, recorded as a `SendMessage` result rather than a launch.
   It was neither counted nor shown, and its completion marked the session
   unreadable from then on.
+- **Stopping Vigil removes the menu.** `vigil stop`, and the menu's new
+  **Quit Vigil**, quit SwiftBar as well; `vigil start` opens it again. The
+  menu used to stay up saying Vigil was not running, and SwiftBar shows its
+  own icon once no plugin is visible, so hiding the item alone was not enough.
 - The mode's check mark follows its text. The native check made macOS reserve
   a column down the left of the whole menu.
 - The tick gains `changed_at`, `on_battery`, `battery_pct` and `sessions`.

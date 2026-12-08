@@ -517,6 +517,12 @@ where
         o,
         "History… | bash=\"{exe}\" param0=log param1=-f terminal=true"
     );
+    o.push_str("---\n");
+    // `stop` quits SwiftBar too, so there is no menu left to refresh.
+    let _ = writeln!(
+        o,
+        "Quit Vigil | bash=\"{exe}\" param0=stop param1=--yes terminal=false"
+    );
     o
 }
 
@@ -792,7 +798,9 @@ mod tests {
             ---\n\
             Check again | bash=\"/a b/vigil\" param0=refresh terminal=false refresh=true\n\
             Details… | bash=\"/a b/vigil\" param0=status terminal=true\n\
-            History… | bash=\"/a b/vigil\" param0=log param1=-f terminal=true\n";
+            History… | bash=\"/a b/vigil\" param0=log param1=-f terminal=true\n\
+            ---\n\
+            Quit Vigil | bash=\"/a b/vigil\" param0=stop param1=--yes terminal=false\n";
         assert_eq!(menu(Some(&t), Mode::Auto), want);
     }
 

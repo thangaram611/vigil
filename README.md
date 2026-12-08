@@ -189,7 +189,7 @@ vigil mode auto     # back to agent detection (default)
 
 The mode persists across restarts and takes effect on the daemon's next tick. Thermal pressure and the battery floor still release the hold in every mode — `on` outranks detection, not the safety guards.
 
-The menu-bar item is a [SwiftBar](https://github.com/swiftbar/SwiftBar) plugin. It says in plain words whether the Mac is staying awake and why, lists each agent with its project and what it is doing, hangs its helpers beneath it (the subagents it runs and the jobs it delegated through agent-companion), shows the power source and where the battery guard steps in, and offers the three modes and **Check again**.
+The menu-bar item is a [SwiftBar](https://github.com/swiftbar/SwiftBar) plugin. It says in plain words whether the Mac is staying awake and why, lists each agent with its project and what it is doing, hangs its helpers beneath it (the subagents it runs and the jobs it delegated through agent-companion), shows the power source and where the battery guard steps in, and offers the three modes, **Check again** and **Quit Vigil**.
 
 ```text
  Staying awake
@@ -216,6 +216,8 @@ vigil setup             # writes vigil.1d.sh into that folder
 
 The plugin is a shim around `vigil menubar --stream`, a SwiftBar streamable plugin: one long-lived process that reads only the daemon's tick file and the mode file and prints the menu when it changes, so the menu follows the daemon within a second and never scans provider transcripts. `vigil reload` restarts it.
 
+The menu runs only while Vigil does. `vigil stop`, or **Quit Vigil** in the menu, quits SwiftBar too, since SwiftBar puts up its own icon once no plugin is showing. `vigil start` opens SwiftBar again, and both come back at login. Any other SwiftBar plugin goes with it.
+
 The icon is an eye: Vigil keeps watch while the Mac stays awake.
 
 | Icon | Meaning |
@@ -224,7 +226,7 @@ The icon is an eye: Vigil keeps watch while the Mac stays awake.
 | half-closed eye | Work just finished; sleep is allowed again in a few seconds |
 | moon | Free to sleep |
 | battery / thermometer | A safety guard is letting the Mac sleep |
-| warning triangle | Vigil is not running |
+| warning triangle | Vigil is not running though it was not stopped; **Find out why…** runs `vigil doctor` |
 | `Always` / `Never` beside the icon | A manual mode is set (`Never` shows a struck-through eye) |
 
 ## Command Surface
@@ -232,7 +234,7 @@ The icon is an eye: Vigil keeps watch while the Mac stays awake.
 | Command | Use |
 | --- | --- |
 | `vigil setup` | Install the user LaunchAgent, root helper, log rotation, install snapshot, and PATH link. |
-| `vigil start` / `vigil stop` | Bootstrap or boot out the LaunchAgent. |
+| `vigil start` / `vigil stop` | Bootstrap or boot out the LaunchAgent, and open or quit SwiftBar with it. |
 | `vigil reload` | Rebuild, re-sync install binaries, heal the PATH link, and restart launchd. |
 | `vigil status` | Say whether the Mac is staying awake, why, and who is working. `--verbose` adds the evidence; `--json` is schema version 2. |
 | `vigil refresh` | Request and acknowledge one daemon evaluation; consume release grace when automatic demand is zero. |

@@ -6,7 +6,8 @@
 //! the daemon's first tick to land. A `fresh` scan → `ready`; the service going
 //! away mid-wait → `service not running` (exit 1 from the wait, but start still
 //! returns 0 in practice — see below); a timeout → `pending`, which is NOT an
-//! error. NO `kickstart`.
+//! error. NO `kickstart`. Then the menu: SwiftBar is launched (or the plugin
+//! restarted) when Vigil's plugin is installed, since `stop` quits it.
 
 use std::ffi::OsString;
 
@@ -29,12 +30,11 @@ pub fn run(args: Vec<OsString>) -> ! {
     let installer = MacosLaunchdInstaller::new();
 
     // The clack-style UI, bound once to the interactive gate. When false (--yes,
-    // piped, CI) the rail is never drawn at all: `start` historically printed NO
-    // header/intro/outro, only the `launchd:` line + the daemon-scan progress, so
-    // the plain path below reproduces exactly those bytes. The rail (intro / step
-    // header / `✓` / outro) is added ONLY in interactive mode; the body `launchd:`
-    // line is rendered via `Step::detail` whose plain fallback is the verbatim old
-    // line.
+    // piped, CI) the rail is never drawn at all: `start` prints NO
+    // header/intro/outro, only the `launchd:` line, the daemon-scan progress and
+    // the menu-bar line. The rail (intro / step header / `✓` / outro) is added
+    // ONLY in interactive mode; the body `launchd:` line is rendered via
+    // `Step::detail` whose plain fallback is the verbatim old line.
     let ui = Tui::new(interactive(yes));
     let interactive = ui.is_interactive();
 
@@ -75,9 +75,12 @@ pub fn run(args: Vec<OsString>) -> ! {
                 pb.done("user LaunchAgent started");
             }
         }
+        if let Some(menu) = show_menu() {
+            ui.detail(menu, "");
+        }
         ui.outro("vigil: start complete");
     } else {
-        // Byte-frozen plain path — exactly what `start` always printed.
+        // Plain path: what `start` always printed, then the menu-bar line.
         match state {
             StartState::AlreadyLoaded => {
                 anstream::println!(
@@ -95,8 +98,22 @@ pub fn run(args: Vec<OsString>) -> ! {
                 wait_for_daemon_scan(&cfg);
             }
         }
+        if let Some(menu) = show_menu() {
+            anstream::println!("  {menu}");
+        }
     }
     std::process::exit(0);
+}
+
+/// Bring the menu back with Vigil, after the daemon's first scan: `stop` quit
+/// SwiftBar. `None` when Vigil's plugin is not installed.
+fn show_menu() -> Option<&'static str> {
+    vigil::swiftbar::plugin_dir().filter(|dir| vigil::swiftbar::installed(dir))?;
+    Some(if vigil::swiftbar::show() {
+        "menu bar: SwiftBar running"
+    } else {
+        "menu bar: could not open SwiftBar"
+    })
 }
 
 /// The bounded first-scan wait (§2.3.5, bash `cmd_wait_for_daemon_scan`).

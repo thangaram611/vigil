@@ -220,7 +220,7 @@ pub fn run(args: Vec<OsString>) -> ! {
             let snapshot = format!("{}/bin/vigil", cfg.install_dir);
             match vigil::swiftbar::install(&dir, &snapshot) {
                 Ok(plugin) => {
-                    vigil::swiftbar::refresh();
+                    vigil::swiftbar::show();
                     pb.detail(
                         &format!("plugin: {}", plugin.display()),
                         &format!("     plugin: {}", plugin.display()),

@@ -6,7 +6,11 @@
 //! streamable plugin: SwiftBar starts it once and it prints the menu whenever
 //! that changes. SwiftBar ignores the interval in the name of a streamable
 //! plugin and does not restart one that exits; a refresh does (measured on
-//! 2.1.1), so [`refresh`] follows every reinstall.
+//! 2.1.1), so [`show`] follows every reinstall.
+//!
+//! The menu lives as long as Vigil runs: `vigil stop` [`quit`]s SwiftBar and
+//! `vigil start` [`show`]s it again. SwiftBar draws its own icon once no
+//! plugin item is visible, so hiding Vigil's item alone would leave one behind.
 //!
 //! SwiftBar decides a plugin's type when it first sees the file. Rewritten in
 //! place from a standard plugin to a streamable one, the file kept its 5-second
@@ -17,6 +21,7 @@
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// `{name}.{interval}.{ext}`. The interval is unused by a streamable plugin;
 /// a day bounds the damage if SwiftBar ever ran this as a standard one.
@@ -29,9 +34,9 @@ const STANDARD_PLUGIN_FILE: &str = "vigil.5s.sh";
 pub fn plugin_dir() -> Option<PathBuf> {
     let dir = match std::env::var("VIGIL_SWIFTBAR_PLUGIN_DIR") {
         Ok(v) => v,
-        Err(_) => std::process::Command::new("/usr/bin/defaults")
+        Err(_) => Command::new("/usr/bin/defaults")
             .args(["read", "com.ameba.SwiftBar", "PluginDirectory"])
-            .stderr(std::process::Stdio::null())
+            .stderr(Stdio::null())
             .output()
             .ok()
             .filter(|o| o.status.success())
@@ -61,16 +66,57 @@ pub fn render_plugin(vigil_bin: &str) -> String {
     )
 }
 
-/// Ask SwiftBar to restart the plugin, so the stream runs the binary and shim
-/// just installed. Does nothing when SwiftBar is not running.
-pub fn refresh() {
-    let _ = std::process::Command::new("/usr/bin/open")
+/// Show the menu, running the binary and shim just installed: restart the
+/// plugin in a running SwiftBar, or launch SwiftBar. `false` when SwiftBar
+/// could not be launched.
+///
+/// The two are kept apart. A `swiftbar://` URL does not launch SwiftBar (seen
+/// on 2.1.1, macOS 27), and SwiftBar answers the reopen that `open` sends a
+/// running copy with its menu-bar recovery alert on macOS 26 and later (its
+/// `applicationShouldHandleReopen`).
+pub fn show() -> bool {
+    if running() {
+        let _ = Command::new("/usr/bin/open")
+            .args([
+                "-g",
+                &format!("swiftbar://refreshplugin?name={PLUGIN_FILE}"),
+            ])
+            .stderr(Stdio::null())
+            .status();
+        return true;
+    }
+    Command::new("/usr/bin/open")
+        .args(["-g", "-b", "com.ameba.SwiftBar"])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Quit SwiftBar if it is running; the orphaned stream then ends itself.
+/// SIGTERM, since a quit Apple Event needs Automation consent.
+pub fn quit() {
+    find_swiftbar("/usr/bin/pkill");
+}
+
+fn running() -> bool {
+    find_swiftbar("/usr/bin/pgrep")
+}
+
+/// `pgrep`/`pkill` this user's SwiftBar: whether one matched. `-a`, because
+/// both skip their own ancestors by default and the menu's actions run under
+/// SwiftBar.
+fn find_swiftbar(tool: &str) -> bool {
+    Command::new(tool)
         .args([
-            "-g",
-            &format!("swiftbar://refreshplugin?name={PLUGIN_FILE}"),
+            "-a",
+            "-x",
+            "-U",
+            &crate::config::get_uid().to_string(),
+            "SwiftBar",
         ])
-        .stderr(std::process::Stdio::null())
-        .status();
+        .stdout(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// Whether a shim of either generation is in `dir`.

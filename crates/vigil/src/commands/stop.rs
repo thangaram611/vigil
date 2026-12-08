@@ -1,8 +1,9 @@
 //! `vigil stop` — boot out the user LaunchAgent (§4.5, §2.2.3).
 //!
 //! `bootout` → up-to-50×100ms poll until `launchctl print` fails → remove
-//! `daemon.tick` → done. Idempotent: a "not loaded" agent prints the soft path
-//! and still removes the tick file (best-effort).
+//! `daemon.tick` → quit SwiftBar when Vigil's plugin is installed → done.
+//! Idempotent: a "not loaded" agent prints the soft path and still removes the
+//! tick file (best-effort) and quits SwiftBar.
 //!
 //! The 50×100ms poll lives in [`crate::service`]'s `stop_user_agent` (the seam
 //! that is unit-tested against a scripted `Launchctl` fake). This command is the
@@ -29,10 +30,9 @@ pub fn run(args: Vec<OsString>) -> ! {
     let installer = MacosLaunchdInstaller::new();
 
     // The clack-style UI, bound once to the interactive gate. When false (--yes,
-    // piped, CI) the rail is never drawn: `stop` historically printed ONLY the
-    // single `launchd:` line, so the plain path below reproduces exactly those
-    // bytes. The rail (intro / step header / `✓` / outro) is added ONLY in
-    // interactive mode.
+    // piped, CI) the rail is never drawn: the plain path prints only the
+    // `launchd:` line and the menu-bar line. The rail (intro / step header / `✓`
+    // / outro) is added ONLY in interactive mode.
     let ui = Tui::new(interactive(yes));
     let interactive = ui.is_interactive();
 
@@ -41,6 +41,8 @@ pub fn run(args: Vec<OsString>) -> ! {
         Ok(s) => s,
         Err(e) => die(&format!("stop failed: {e}")),
     };
+    // The menu goes with Vigil: SwiftBar is quit last (below).
+    let menu = vigil::swiftbar::plugin_dir().is_some_and(|dir| vigil::swiftbar::installed(&dir));
 
     if interactive {
         ui.intro("vigil: stopping");
@@ -53,10 +55,13 @@ pub fn run(args: Vec<OsString>) -> ! {
             ),
             StopState::NotLoaded => pb.detail("launchd: not loaded", ""),
         }
+        if menu {
+            pb.detail("menu bar: SwiftBar quit", "");
+        }
         pb.done("user LaunchAgent stopped");
         ui.outro("vigil: stop complete");
     } else {
-        // Byte-frozen plain path — exactly what `stop` always printed.
+        // Plain path: the `launchd:` line `stop` always printed, then the menu.
         match state {
             StopState::BootedOut => {
                 anstream::println!("  launchd: booted out {}", vigil::service::USER_AGENT_LABEL);
@@ -65,6 +70,14 @@ pub fn run(args: Vec<OsString>) -> ! {
                 anstream::println!("  launchd: not loaded");
             }
         }
+        if menu {
+            anstream::println!("  menu bar: SwiftBar quit");
+        }
+    }
+    // Last, once every line is out: the menu's Quit runs this command under
+    // SwiftBar, and its output pipe goes with it.
+    if menu {
+        vigil::swiftbar::quit();
     }
     std::process::exit(0);
 }
