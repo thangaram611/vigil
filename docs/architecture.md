@@ -225,7 +225,13 @@ version 2 tick without them still reads.
 state, uncertainty and its helpers. A helper is a subagent the session is
 running or a job it delegated. Subagents are Claude's: unfinished background
 children plus `Agent` calls the main thread still awaits, both since the host
-started, labelled with the type and description of the launching call. A job
+started, labelled with the type and description of the launching call. A
+finished subagent that is sent a message runs again: Claude records that as a
+`SendMessage` result naming the agent (`resumedAgentId`), and the resumed run's
+completion notice names that call, not the launch. The reducer therefore moves
+the child onto the resuming call; without that the run is not work, and its
+completion reads as a notice matching nothing, which marks the whole session
+unreadable (measured on Claude Code 2.1.329, 22 resumes in one session). A job
 hangs under the session its record names as host; when the subagent that owns
 it resolves (a background child by its id, a foreground one through its
 `subagents/agent-<id>.meta.json`), the job stands in that subagent's place. A

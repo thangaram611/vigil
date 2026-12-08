@@ -625,3 +625,79 @@ fn a_delegated_job_hangs_under_the_session_and_subagent_that_own_it() {
     // The tree is for reading; every job still counts as an agent working.
     assert_eq!((s.working(), s.demand()), (4, 4));
 }
+
+#[test]
+fn claude_subagent_resumed_with_a_message_is_running_again_until_that_call_completes() {
+    use serde_json::json;
+    use std::collections::BTreeSet;
+    // The shapes are Claude Code 2.1.329's: a resume is a SendMessage result
+    // naming the agent, and the resumed run's completion names that call.
+    let notice = |uuid: &str, call: &str| {
+        json!({
+            "uuid": uuid, "type": "queue-operation", "operation": "enqueue",
+            "content": format!("<task-notification><task-id>agent-1</task-id><tool-use-id>{call}</tool-use-id><status>completed</status></task-notification>")
+        })
+    };
+    let host_start = chrono::DateTime::parse_from_rfc3339("2026-11-21T06:00:00Z")
+        .unwrap()
+        .timestamp();
+    let mut c = vigil::activity::claude::Claude::default();
+    let state =
+        |c: &vigil::activity::claude::Claude| c.owned_state(false, host_start, &BTreeSet::new()).0;
+    c.event(
+        &json!({"uuid": "u1", "timestamp": "2026-11-21T06:38:40Z", "message": {"content": [
+            {"type": "tool_use", "id": "launch", "name": "Agent",
+             "input": {"subagent_type": "general-purpose", "description": "Build the screens"}}
+        ]}}),
+    );
+    c.event(&json!({
+        "uuid": "u2", "timestamp": "2026-11-21T06:38:41Z",
+        "toolUseResult": {"isAsync": true, "status": "async_launched", "agentId": "agent-1"},
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "launch"}]}
+    }));
+    c.event(&notice("u3", "launch"));
+    assert_eq!(state(&c), State::Idle);
+    assert!(c.subagents(host_start).is_empty());
+
+    c.event(
+        &json!({"uuid": "u4", "timestamp": "2026-11-21T07:22:45Z", "message": {"content": [
+            {"type": "tool_use", "id": "resume", "name": "SendMessage", "input": {"to": "agent-1"}}
+        ]}}),
+    );
+    c.event(&json!({
+        "uuid": "u5", "timestamp": "2026-11-21T07:22:45Z",
+        "toolUseResult": {"success": true, "message": "Resuming agent agent-1",
+                          "resumedAgentId": "agent-1", "revivedAgentId": "agent-1"},
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "resume"}]}
+    }));
+    assert_eq!(state(&c), State::Working, "the resumed run is work");
+    let running = c.subagents(host_start);
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].label(), "general-purpose · Build the screens");
+    assert_eq!(running[0].call, "resume");
+
+    c.event(&notice("u6", "resume"));
+    assert_eq!(
+        state(&c),
+        State::Idle,
+        "finished, and the session still reads"
+    );
+    assert!(!c.gap);
+    assert!(c.subagents(host_start).is_empty());
+
+    // An agent resumed before this reader saw its launch is still a subagent.
+    c.event(&json!({
+        "uuid": "u7", "timestamp": "2026-11-21T07:30:00Z",
+        "toolUseResult": {"success": true, "resumedAgentId": "agent-2"},
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "resume-2"}]}
+    }));
+    assert_eq!(state(&c), State::Working);
+    assert_eq!(c.subagents(host_start)[0].label(), "subagent");
+    // A message that resumed nothing changes nothing.
+    c.event(&json!({
+        "uuid": "u8", "timestamp": "2026-11-21T07:31:00Z",
+        "toolUseResult": {"success": false, "resumedAgentId": "agent-1"},
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "resume-3"}]}
+    }));
+    assert_eq!(c.subagents(host_start).len(), 1);
+}

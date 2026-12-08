@@ -80,13 +80,14 @@ impl Claude {
         if result["isAsync"] == true && text(result, "status") != "async_launched" {
             self.gap = true;
         }
+        // The call this event answers.
+        let tool = v["message"]["content"]
+            .as_array()
+            .and_then(|a| a.iter().find(|c| text(c, "type") == "tool_result"))
+            .map(|c| text(c, "tool_use_id"))
+            .unwrap_or("");
         if result["isAsync"] == true && text(result, "status") == "async_launched" {
             let agent = text(result, "agentId");
-            let tool = v["message"]["content"]
-                .as_array()
-                .and_then(|a| a.iter().find(|c| text(c, "type") == "tool_result"))
-                .map(|c| text(c, "tool_use_id"))
-                .unwrap_or("");
             if agent.is_empty() || tool.is_empty() {
                 self.gap = true;
                 return;
@@ -122,6 +123,25 @@ impl Claude {
                     );
                 }
             }
+        }
+        // A finished subagent that is sent a message runs again, under the call
+        // that sent it: the resumed run's completion names that call, not the
+        // launch. Unseen, the run would not be work and its completion would
+        // read as a notice that matches nothing.
+        let resumed = text(result, "resumedAgentId");
+        if !resumed.is_empty() && result["success"] != false {
+            if tool.is_empty() {
+                self.gap = true;
+                return;
+            }
+            let child = self.children.entry(resumed.to_owned()).or_default();
+            child.tool = tool.to_owned();
+            child.birth = super::timestamp(v);
+            child.finished = false;
+            child.generation = true;
+            child.calls.clear();
+            child.gap = false;
+            child.ambiguous_invocation = false;
         }
         let agent = text(v, "agentId");
         if agent.is_empty() {

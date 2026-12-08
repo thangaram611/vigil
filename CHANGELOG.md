@@ -29,6 +29,10 @@ lives in `git log`; scope lives in [`ROADMAP.md`](./ROADMAP.md).
   evaluation, so it no longer calls a running job unknown while the daemon holds
   for it. The code's own terms (hold, cached policy, uncertain demand) moved
   under `--verbose` as evidence.
+- **A resumed subagent is work.** A finished Claude subagent that is sent a
+  message runs again, recorded as a `SendMessage` result rather than a launch.
+  It was neither counted nor shown, and its completion marked the session
+  unreadable from then on.
 - The tick gains `changed_at`, `on_battery`, `battery_pct` and `sessions`.
   Session rows carry `project`, `delegated` and `subagents` in status JSON too.
 - The engage log line names every source of the demand (`because=`).
