@@ -8,7 +8,7 @@
 //! cleanup), and propagates the child's exit code. The log test asserts the
 //! intentional paging deviation: a large log is NOT dumped whole.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -78,6 +78,24 @@ fn sigterm(pid: u32) {
     }
 }
 
+/// The wrapper's pidfile, as `(name, body)`: polled for as long as the wrapper
+/// lives, `None` if it exits without one. No fixed budget, because how long the
+/// wrapper takes to start is not ours to bound: macOS checks a freshly built
+/// binary on its first run, 1 to 1.5 s alone and longer behind other builds
+/// (a 5 s budget failed 1 run in 3 at a load of 50, 2026-12-23).
+fn wrapper_pidfile(child: &mut std::process::Child, active_dir: &Path) -> Option<(String, String)> {
+    loop {
+        let found = wrapper_pidfiles(active_dir).into_iter().find_map(|name| {
+            let body = std::fs::read_to_string(active_dir.join(&name)).ok()?;
+            Some((name, body))
+        });
+        if found.is_some() || child.try_wait().expect("poll the wrapper").is_some() {
+            return found;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Count the `wrapper-*.pid` files currently in `active_dir`.
 fn wrapper_pidfiles(active_dir: &std::path::Path) -> Vec<String> {
     let Ok(rd) = std::fs::read_dir(active_dir) else {
@@ -103,18 +121,8 @@ fn run_creates_pidfile_during_child_and_removes_after() {
     cmd.args(["run", "sleep", "5"]);
     let mut child = cmd.spawn().expect("spawn vigil run");
 
-    // Poll up to ~5s for the wrapper pidfile to appear (binary startup latency).
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut during = Vec::new();
-    while Instant::now() < deadline {
-        during = wrapper_pidfiles(&active);
-        if !during.is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
     assert!(
-        !during.is_empty(),
+        wrapper_pidfile(&mut child, &active).is_some(),
         "a wrapper-*.pid must exist DURING the child's lifetime, found none in {active:?}"
     );
 
@@ -412,17 +420,7 @@ fn run_pidfile_cmd_field_is_space_joined() {
     cmd.args(["run", "sleep", "5"]);
     let mut child = cmd.spawn().expect("spawn vigil run sleep 5");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut body = String::new();
-    while Instant::now() < deadline {
-        if let Some(name) = wrapper_pidfiles(&active).into_iter().next()
-            && let Ok(b) = std::fs::read_to_string(active.join(&name))
-        {
-            body = b;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let (_, body) = wrapper_pidfile(&mut child, &active).unwrap_or_default();
     sigterm(child.id());
     let _ = child.wait();
 
