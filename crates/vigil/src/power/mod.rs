@@ -225,16 +225,23 @@ impl<I: HelperClient, C: CaffeinateAssertion, S: SleepReader> PowerMachine<'_, I
     /// failed → clear daemon baseline.json. Mirrors bash `vigil_pmset_release`,
     /// which does not return early on a failed helper release.
     pub fn full_release(&self) {
-        // helper release (failure logged but does not short-circuit cleanup).
-        let _ = self.ipc.release();
+        self.helper_release();
         self.kill_caffeinate();
         self.clear_baseline();
+    }
+
+    /// Ask the helper to release. A failure does not stop the caller's cleanup,
+    /// but it is logged: the helper may not have let the Mac sleep again.
+    fn helper_release(&self) {
+        if let Err(e) = self.ipc.release() {
+            tracing::warn!("helper release failed: {e}");
+        }
     }
 
     /// Soft release (thermal path): helper release → kill caffeinate → KEEP
     /// baseline.json so a later re-engage can still restore the original state.
     pub fn soft_release(&self) {
-        let _ = self.ipc.release();
+        self.helper_release();
         self.kill_caffeinate();
         // baseline.json intentionally kept.
     }
@@ -790,8 +797,48 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_helper_release_is_logged() {
+        use std::sync::{Arc, Mutex};
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let h = Harness::new(1);
+        let failing = FailingIpc;
+        let m = PowerMachine {
+            ipc: &failing,
+            caffeinate: &h.caffeinate,
+            sleep: &h.sleep,
+            baseline_file: h.baseline_file.clone(),
+            caffeinate_pidfile: h.caffeinate_pidfile.clone(),
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let writer = {
+            let log = log.clone();
+            move || Capture(log.clone())
+        };
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(writer)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            m.full_release();
+            m.soft_release();
+        });
+        let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.matches("WARN").count(), 2, "{log}");
+        assert_eq!(log.matches("helper release failed").count(), 2, "{log}");
+    }
+
+    #[test]
     fn full_release_cleans_up_even_when_helper_release_fails() {
-        // full_release(): `let _ = ipc.release()` (result IGNORED) -> kill_caffeinate
+        // full_release(): helper release (failure only logged) -> kill_caffeinate
         // -> clear_baseline. A failing helper release does NOT short-circuit the
         // cleanup (mirrors bash `vigil_pmset_release`, which never returns early on
         // a failed release): the recorded caffeinate is still SIGTERMed, the pidfile

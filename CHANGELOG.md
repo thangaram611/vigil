@@ -64,6 +64,7 @@ lives in `git log`; scope lives in [`ROADMAP.md`](./ROADMAP.md).
   "booted out"; a daemon slower than that to exit (it releases the hold first)
   was then found "already loaded" by `reload`, which started nothing and left
   Vigil stopped. The wait now lasts as long as launchd lets the daemon live.
+- A helper release that fails is logged. It was ignored without a word.
 - The mode's check mark follows its text. The native check made macOS reserve
   a column down the left of the whole menu.
 - The tick gains `changed_at`, `on_battery`, `battery_pct` and `sessions`.
