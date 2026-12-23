@@ -2,8 +2,9 @@
 //! launchd (§4.3, §2.2.4).
 //!
 //! Build and continue as the fresh `vigil` → `cmd_sync_install` → re-render the
-//! plist if present → `stop` (bootout + 50×100ms poll) → `start` (bootstrap +
-//! enable + bounded wait) → restart an installed menu-bar plugin → done.
+//! plist if present → `stop` (bootout, then wait until it is gone) → `start`
+//! (bootstrap + enable + bounded wait) → restart an installed menu-bar plugin →
+//! done.
 //!
 //! NEVER `kickstart -k`: kickstart restarts the process but launchd keeps the
 //! CACHED plist, so plist changes never take effect. reload MUST re-read the
@@ -91,7 +92,7 @@ pub fn run(args: Vec<OsString>) -> ! {
     }
     pb.done("LaunchAgent plist re-rendered");
 
-    // 3. Stop (bootout + 50×100ms poll). NEVER kickstart.
+    // 3. Stop (bootout, then wait until it is gone). NEVER kickstart.
     ui.rail_space();
     let pb = ui.step("stopping", "  3. stopping");
     let stop_state = match installer.stop_user_agent(&cfg) {

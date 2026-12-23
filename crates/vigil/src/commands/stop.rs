@@ -1,11 +1,11 @@
 //! `vigil stop` — boot out the user LaunchAgent (§4.5, §2.2.3).
 //!
-//! `bootout` → up-to-50×100ms poll until `launchctl print` fails → remove
-//! `daemon.tick` → quit SwiftBar when Vigil's plugin is installed → done.
+//! `bootout` → poll until `launchctl print` fails → remove `daemon.tick` → quit
+//! SwiftBar when Vigil's plugin is installed → done.
 //! Idempotent: a "not loaded" agent prints the soft path and still removes the
 //! tick file (best-effort) and quits SwiftBar.
 //!
-//! The 50×100ms poll lives in [`crate::service`]'s `stop_user_agent` (the seam
+//! The poll lives in [`crate::service`]'s `stop_user_agent` (the seam
 //! that is unit-tested against a scripted `Launchctl` fake). This command is the
 //! thin CLI wrapper that prints the bash-exact strings and routes the exit code.
 
@@ -149,8 +149,7 @@ mod tests {
     /// The non-uniform extra assertions are modeled as per-row `Option` fields:
     /// `expect_print_calls` (only checked for the first scenario) and
     /// `expect_sleeps_is_poll_max` (the second scenario, where sleeps must equal
-    /// BOOTOUT_POLL_MAX rather than a fixed count). The `BOOTOUT_POLL_MAX == 50`
-    /// literal assertion is kept once, after the loop.
+    /// BOOTOUT_POLL_MAX rather than a fixed count).
     #[test]
     fn bootout_poll_table() {
         // (label, loaded_for, expect_state, expect_booted_out, expect_sleeps,
@@ -183,7 +182,7 @@ mod tests {
                 expect_print_calls: Some(5),
             },
             // Always-loaded: the poll must stop after exactly BOOTOUT_POLL_MAX
-            // sleeps (50×100ms).
+            // sleeps.
             Case {
                 label: "bounded at BOOTOUT_POLL_MAX",
                 loaded_for: usize::MAX,
@@ -223,7 +222,7 @@ mod tests {
             if c.expect_sleeps_is_poll_max {
                 assert_eq!(
                     o.sleeps, BOOTOUT_POLL_MAX,
-                    "{}: always-loaded poll must be bounded at 50×100ms",
+                    "{}: always-loaded poll must be bounded",
                     c.label
                 );
             }
@@ -231,9 +230,5 @@ mod tests {
                 assert_eq!(o.print_calls, print_calls, "{}: print_calls", c.label);
             }
         }
-
-        // The BOOTOUT_POLL_MAX literal assertion (kept once, from the original
-        // bootout_poll_is_bounded_at_50 test).
-        assert_eq!(BOOTOUT_POLL_MAX, 50);
     }
 }

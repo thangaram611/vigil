@@ -102,7 +102,7 @@ pub enum StartState {
 /// Outcome of [`ServiceInstaller::stop_user_agent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopState {
-    /// The agent was loaded and has been `bootout`-ed (after the 50×100ms poll).
+    /// The agent was loaded and has been `bootout`-ed (after the poll).
     BootedOut,
     /// The agent was not loaded — nothing to do (idempotent).
     NotLoaded,
@@ -209,7 +209,7 @@ pub fn user_agent_model(cfg: &VigilConfig) -> UserAgentPlist {
         // 6 s as `Background`, 1 to 3 s as `Standard` and 0.1 to 0.3 s as
         // `Interactive` (measured 2026-12-23, load 46 to 64 on 15 cores).
         process_type: "Interactive".to_string(),
-        exit_timeout: 60,
+        exit_timeout: USER_AGENT_EXIT_TIMEOUT,
         throttle_interval: 10,
         stdout_path: format!("{}/daemon.out.log", cfg.log_dir),
         stderr_path: format!("{}/daemon.err.log", cfg.log_dir),
@@ -439,7 +439,7 @@ fn bool_tag(b: bool) -> &'static str {
 // ── launchctl seam (testable without the real system) ─────────────────────────
 
 /// The `launchctl` operations the installer needs, behind a trait so the
-/// 50×100ms bootout poll is unit-testable without touching the real service
+/// bootout poll is unit-testable without touching the real service
 /// manager (spec §2.2.3, Q6). The real impl shells out; the test impl is a
 /// scripted fake.
 pub trait Launchctl {
@@ -507,8 +507,16 @@ impl Launchctl for RealLaunchctl {
 
 // ── the installer seam ────────────────────────────────────────────────────────
 
-/// Maximum bootout poll iterations (spec §2.2.3, Q6: EXACTLY 50). 50 × 100ms = 5s.
-pub const BOOTOUT_POLL_MAX: usize = 50;
+/// The daemon's `ExitTimeOut`: how long launchd lets it take to exit, in seconds.
+const USER_AGENT_EXIT_TIMEOUT: i64 = 60;
+
+/// Maximum bootout poll iterations, 100 ms apart: the daemon's `ExitTimeOut` and
+/// 5 s over. The service stays loaded until the daemon has exited, and the
+/// daemon first releases the hold, a helper round trip with a 10 s timeout.
+/// Bounded at 5 s, `stop` called a daemon 10 s in exiting "booted out"; `reload`
+/// then found it "already loaded", started nothing and left Vigil stopped
+/// (2026-12-23).
+pub const BOOTOUT_POLL_MAX: usize = (USER_AGENT_EXIT_TIMEOUT as usize + 5) * 10;
 
 /// The service-management contract, implemented by [`MacosLaunchdInstaller`].
 pub trait ServiceInstaller {
@@ -524,7 +532,8 @@ pub trait ServiceInstaller {
     /// Bootstrap (load) the user agent: `bootstrap` + best-effort `enable`.
     /// Idempotent: already-loaded → [`StartState::AlreadyLoaded`].
     fn start_user_agent(&self, cfg: &VigilConfig) -> Result<StartState, ServiceError>;
-    /// Bootout the user agent with the 50×100ms poll. Idempotent.
+    /// Bootout the user agent and wait for it to be gone ([`BOOTOUT_POLL_MAX`]).
+    /// Idempotent.
     fn stop_user_agent(&self, cfg: &VigilConfig) -> Result<StopState, ServiceError>;
     /// True iff the agent is currently loaded (`launchctl print` succeeds).
     fn is_loaded(&self, cfg: &VigilConfig) -> bool;
@@ -612,7 +621,7 @@ impl<L: Launchctl> ServiceInstaller for MacosLaunchdInstaller<L> {
         let domain = Self::user_domain();
         if self.launchctl.print_ok(&domain, USER_AGENT_LABEL) {
             // bootout returns quickly but deregistration can outlast it; poll
-            // until `print` fails, bounded at 50×100ms (spec §2.2.3, Q6).
+            // until `print` fails, bounded at BOOTOUT_POLL_MAX.
             self.launchctl.bootout(&domain, USER_AGENT_LABEL);
             for _ in 0..BOOTOUT_POLL_MAX {
                 if !self.launchctl.print_ok(&domain, USER_AGENT_LABEL) {

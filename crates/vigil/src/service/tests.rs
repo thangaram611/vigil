@@ -10,8 +10,8 @@
 //!        - host uid / username (the goldens baked this host's `id -u`/`id -un`;
 //!          a render test on a different host templates them from the live `id`,
 //!          matching the bash render which calls `id` directly).
-//!   2. **Launchctl seam** — the 50×100ms bootout poll loops until `print` fails,
-//!      at most 50 times, 100ms each, with NO real launchctl/sudo.
+//!   2. **Launchctl seam** — the bootout poll loops until `print` fails,
+//!      at most `BOOTOUT_POLL_MAX` times, with NO real launchctl/sudo.
 
 use super::*;
 use crate::config::VigilConfig;
@@ -279,7 +279,7 @@ fn xml_special_chars_are_escaped_by_library_primitive() {
     assert_eq!(escaped, "a &amp; b &lt; c &gt; d &quot; e &apos; f");
 }
 
-// ── launchctl seam: the 50×100ms bootout poll ─────────────────────────────────
+// ── launchctl seam: the bootout poll ──────────────────────────────────────────
 
 /// A scripted fake `launchctl`. `print_results` is a queue of booleans consumed
 /// one-per-`print_ok` call; `sleeps` and `bootouts` count the poll behavior.
@@ -343,22 +343,37 @@ fn stop_polls_until_print_fails_then_boots_out() {
 }
 
 #[test]
-fn stop_poll_is_bounded_at_exactly_50() {
-    // Gate print = true (loaded). Then `print` ALWAYS true → the poll must stop at
-    // exactly BOOTOUT_POLL_MAX iterations (50 sleeps), never unbounded.
+fn stop_waits_out_a_daemon_slow_to_exit() {
+    // The service stays loaded until the daemon has exited, and the daemon
+    // releases the hold first: here that takes 10 s (100 polls).
     let cfg = golden_config();
     let mut results = vec![true]; // gate
-    results.extend(std::iter::repeat_n(true, 200)); // always loaded
+    results.extend(std::iter::repeat_n(true, 100));
+    results.push(false);
+    let installer = MacosLaunchdInstaller::with_launchctl(FakeLaunchctl::new(results));
+    installer.stop_user_agent(&cfg).expect("stop");
+    assert_eq!(*installer.launchctl.sleep_calls.borrow(), 100);
+    assert!(
+        installer.launchctl.print_results.borrow().is_empty(),
+        "stop returned with the service still loaded"
+    );
+}
+
+#[test]
+fn stop_poll_is_bounded_past_the_exit_timeout() {
+    // Gate print = true (loaded). Then `print` ALWAYS true → the poll must stop at
+    // exactly BOOTOUT_POLL_MAX iterations, never unbounded.
+    let cfg = golden_config();
+    let mut results = vec![true]; // gate
+    results.extend(std::iter::repeat_n(true, BOOTOUT_POLL_MAX + 100)); // always loaded
     let fake = FakeLaunchctl::new(results);
     let installer = MacosLaunchdInstaller::with_launchctl(fake);
     let state = installer.stop_user_agent(&cfg).expect("stop");
     assert_eq!(state, StopState::BootedOut);
-    assert_eq!(
-        *installer.launchctl.sleep_calls.borrow(),
-        BOOTOUT_POLL_MAX,
-        "the bootout poll must be bounded at exactly 50 × 100ms"
-    );
-    assert_eq!(BOOTOUT_POLL_MAX, 50);
+    assert_eq!(*installer.launchctl.sleep_calls.borrow(), BOOTOUT_POLL_MAX);
+    // launchd kills the daemon at its ExitTimeOut: the poll outlasts that.
+    let exit_timeout = user_agent_model(&cfg).exit_timeout as usize;
+    assert_eq!(BOOTOUT_POLL_MAX, (exit_timeout + 5) * 10);
 }
 
 #[test]

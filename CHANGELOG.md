@@ -54,6 +54,10 @@ lives in `git log`; scope lives in [`ROADMAP.md`](./ROADMAP.md).
 - **`setup` and `reload` finish as the binary they just built.** The one on
   PATH is older than the source it installs, and it went on to render the plist
   and write the menu-bar shim, so a change to either took a second `reload`.
+- **`stop` waits until the daemon is gone.** It gave up after 5 s and said
+  "booted out"; a daemon slower than that to exit (it releases the hold first)
+  was then found "already loaded" by `reload`, which started nothing and left
+  Vigil stopped. The wait now lasts as long as launchd lets the daemon live.
 - The mode's check mark follows its text. The native check made macOS reserve
   a column down the left of the whole menu.
 - The tick gains `changed_at`, `on_battery`, `battery_pct` and `sessions`.
