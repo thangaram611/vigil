@@ -16,8 +16,9 @@ use vigil::service::{MacosLaunchdInstaller, ServiceInstaller, StartState};
 
 use super::tui::Tui;
 use super::{
-    LEGACY_SUDOERS_FILE, bin_link_path, cmd_sync_install, die, helper_plist_path, interactive,
-    link_vigil_onto_path, load_config_or_exit, require_admin_allowed_or_die, user_plist_path,
+    LEGACY_SUDOERS_FILE, bin_link_path, cmd_sync_install, continue_as_built, die,
+    helper_plist_path, interactive, is_built, link_vigil_onto_path, load_config_or_exit,
+    require_admin_allowed_or_die, user_plist_path,
 };
 
 /// `vigil setup [--dry-run] [--verbose] [--yes|--non-interactive]`.
@@ -59,11 +60,13 @@ pub fn run(args: Vec<OsString>) -> ! {
     // pre-sudo abort, and VIGIL_TEST_NO_ADMIN already died at guard #1 above).
     // Non-interactive/--yes → `confirm` returns the default WITHOUT prompting →
     // proceeds, identical to today (which skipped the confirm entirely).
-    if !ui.confirm("Proceed with install? Privileged steps run via sudo.", true) {
+    // Asked once: the process that continues as the fresh build has its answer.
+    if !is_built() && !ui.confirm("Proceed with install? Privileged steps run via sudo.", true) {
         // Decline = clean no-op exit 0 (nothing was changed). NOT an error code.
         ui.outro_cancel("vigil: aborted. No privileged changes were made.");
         std::process::exit(0);
     }
+    continue_as_built();
 
     let installer = MacosLaunchdInstaller::new();
 

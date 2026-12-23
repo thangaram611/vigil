@@ -1,9 +1,9 @@
 //! `vigil reload` — re-sync the install binary + re-render the plist + bounce
 //! launchd (§4.3, §2.2.4).
 //!
-//! `cmd_sync_install` → re-render the plist if present → `stop` (bootout +
-//! 50×100ms poll) → `start` (bootstrap + enable + bounded wait) → restart an
-//! installed menu-bar plugin → done.
+//! Build and continue as the fresh `vigil` → `cmd_sync_install` → re-render the
+//! plist if present → `stop` (bootout + 50×100ms poll) → `start` (bootstrap +
+//! enable + bounded wait) → restart an installed menu-bar plugin → done.
 //!
 //! NEVER `kickstart -k`: kickstart restarts the process but launchd keeps the
 //! CACHED plist, so plist changes never take effect. reload MUST re-read the
@@ -19,8 +19,8 @@ use vigil::service::{MacosLaunchdInstaller, ServiceInstaller, StartState, StopSt
 
 use super::tui::Tui;
 use super::{
-    cmd_sync_install, die, interactive, link_vigil_onto_path, load_config_or_exit,
-    require_admin_allowed_or_die, user_plist_path,
+    cmd_sync_install, continue_as_built, die, interactive, link_vigil_onto_path,
+    load_config_or_exit, require_admin_allowed_or_die, user_plist_path,
 };
 
 /// `vigil reload [--yes|--non-interactive]`.
@@ -38,6 +38,7 @@ pub fn run(args: Vec<OsString>) -> ! {
     require_admin_allowed_or_die();
 
     let cfg = load_config_or_exit();
+    continue_as_built();
 
     // The clack-style UI, bound once to the interactive gate. When false (--yes,
     // piped, CI) EVERY method falls back to the byte-frozen plain lines below —

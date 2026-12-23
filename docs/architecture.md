@@ -457,7 +457,10 @@ hidden subcommand of it — plus the separate root `vigil-root-helper`; the old
 
 Trade-off: edits to the source repo do not auto-propagate to the running daemon.
 `vigil reload` re-syncs (rebuild + copy install binaries, heal the PATH symlink,
-re-render the plist, then bootout→bootstrap) in one shot — no `kickstart -k`. A
+re-render the plist, then bootout→bootstrap) in one shot — no `kickstart -k`.
+`setup` and `reload` build first and then continue as the `vigil` just built:
+the binary on PATH is older than the source it installs, and left to finish the
+job it rendered the plist and wrote the menu-bar shim as the old code would. A
 symlink in the install dir back to the source tree would NOT have helped, because
 TCC denies launchd from following symlinks into `~/Documents/` just as it denies
 direct execution.

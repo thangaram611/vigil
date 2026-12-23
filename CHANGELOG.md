@@ -51,6 +51,9 @@ lives in `git log`; scope lives in [`ROADMAP.md`](./ROADMAP.md).
   `Interactive` job, the wait is timed against the clock, and a tick is stale
   after a minute awake: one from before a sleep is aged from the wake, so a
   wake no longer reads as a stopped daemon until the next tick.
+- **`setup` and `reload` finish as the binary they just built.** The one on
+  PATH is older than the source it installs, and it went on to render the plist
+  and write the menu-bar shim, so a change to either took a second `reload`.
 - The mode's check mark follows its text. The native check made macOS reserve
   a column down the left of the whole menu.
 - The tick gains `changed_at`, `on_battery`, `battery_pct` and `sessions`.

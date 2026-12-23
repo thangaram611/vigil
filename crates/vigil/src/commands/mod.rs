@@ -287,6 +287,65 @@ fn resolve_repo_root() -> Option<std::path::PathBuf> {
         .map(|a| a.to_path_buf())
 }
 
+/// Release-build both binaries of the vigil crate, `vigil` and the privileged
+/// `vigil-root-helper`, in one build of the workspace. Returns the repo root
+/// and cargo's target directory. `quiet` hides cargo's own progress.
+///
+/// Building the helper with `vigil` is what makes a RE-`setup` deploy the
+/// CURRENT helper: `cmd_install_root_helper` reuses
+/// `{install}/bin/vigil-root-helper` when it exists, so without this it would
+/// re-install a stale staged copy and any helper fix would silently fail to ship.
+fn build_vigil(quiet: bool) -> Result<(std::path::PathBuf, String), String> {
+    let repo_root =
+        resolve_repo_root().ok_or_else(|| "could not resolve repo root for sync".to_string())?;
+    let manifest = repo_root.join("Cargo.toml");
+    let mut cargo = std::process::Command::new("cargo");
+    cargo
+        .args(["build", "--release", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--bin", "vigil", "--bin", "vigil-root-helper"]);
+    if quiet {
+        cargo.arg("--quiet");
+    }
+    let status = cargo
+        .status()
+        .map_err(|e| format!("could not run cargo build: {e}"))?;
+    if !status.success() {
+        return Err("failed to build vigil (see above)".to_string());
+    }
+    let target_dir = cargo_target_dir(&manifest)
+        .unwrap_or_else(|| repo_root.join("target").to_string_lossy().into_owned());
+    Ok((repo_root, target_dir))
+}
+
+/// Set on the process [`continue_as_built`] starts, so that it builds once.
+const BUILT_ENV: &str = "VIGIL_BUILT";
+
+/// True in the process [`continue_as_built`] started.
+fn is_built() -> bool {
+    std::env::var_os(BUILT_ENV).is_some()
+}
+
+/// Build, then carry on as the `vigil` just built, with the same arguments.
+/// `setup` and `reload` are run from a build older than the source they
+/// install, and that old code went on to render the plist and write the
+/// menu-bar shim, so a change to either took a second run to arrive (the
+/// `ProcessType` change did, 2026-12-23). Cargo's progress shows, since nothing
+/// else has been printed yet.
+fn continue_as_built() {
+    use std::os::unix::process::CommandExt;
+    if is_built() {
+        return;
+    }
+    let (_, target_dir) = build_vigil(false).unwrap_or_else(|e| die(&e));
+    let vigil = format!("{target_dir}/release/vigil");
+    let error = std::process::Command::new(&vigil)
+        .args(std::env::args_os().skip(1))
+        .env(BUILT_ENV, "1")
+        .exec();
+    die(&format!("could not run {vigil}: {error}"));
+}
+
 /// `cargo build --release` the two shipped binaries (`vigil`, `vigil-lock-helper`)
 /// and copy them into `{install}/bin` BEFORE the plist points at them — the TCC
 /// copy-out-of-Documents (§4.7, bash `cmd_sync_install`). Source lives under the
@@ -310,34 +369,7 @@ fn cmd_sync_install(cfg: &VigilConfig, ui: tui::Tui) -> Result<String, String> {
     // the Rust port writes no files into it.
     let _ = std::fs::create_dir_all(&install_lib);
 
-    let repo_root =
-        resolve_repo_root().ok_or_else(|| "could not resolve repo root for sync".to_string())?;
-    let manifest = repo_root.join("Cargo.toml");
-
-    // Build BOTH shipped binaries of the vigil crate (`vigil` + the privileged
-    // `vigil-root-helper`) in one release build of the workspace. Staging the
-    // helper here too is what makes a RE-`setup` deploy the CURRENT helper:
-    // `cmd_install_root_helper` reuses `{install}/bin/vigil-root-helper` when it
-    // exists, so without this it would re-install a stale staged copy and any
-    // helper fix would silently fail to ship.
-    let status = std::process::Command::new("cargo")
-        .arg("build")
-        .arg("--quiet")
-        .arg("--release")
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .arg("--bin")
-        .arg("vigil")
-        .arg("--bin")
-        .arg("vigil-root-helper")
-        .status()
-        .map_err(|e| format!("could not run cargo build: {e}"))?;
-    if !status.success() {
-        return Err("failed to build vigil (see above)".to_string());
-    }
-
-    let target_dir = cargo_target_dir(&manifest)
-        .unwrap_or_else(|| repo_root.join("target").to_string_lossy().into_owned());
+    let (repo_root, target_dir) = build_vigil(true)?;
 
     // Install the `vigil` binary.
     let vigil_src = format!("{target_dir}/release/vigil");
