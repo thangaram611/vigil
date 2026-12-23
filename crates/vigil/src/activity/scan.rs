@@ -100,9 +100,26 @@ pub fn recent_file(path: &Path, idle_after_sec: u32, now: i64) -> bool {
     mtime_secs(path).is_some_and(|mtime| now - mtime < window_secs(idle_after_sec))
 }
 
-/// True iff any file under `dir` whose name matches `pattern` (recursive, like
-/// `find -type f -name PAT`) was modified within the idle window measured from
-/// `now`. Missing/unreadable/empty dir -> false.
+/// Every entry under `dir` that can hold or be one of `agent`'s transcripts.
+///
+/// A Claude project directory also holds whatever an agent leaves there, so
+/// below a session only its `subagents` directory is entered
+/// (`<project>/<session>.jsonl`, `<project>/<session>/subagents/..`). Walked in
+/// full, 62,817 files for 231 transcripts cost each caller 1.3 s: a daemon tick
+/// with a Claude host not yet identified, `vigil status`, `vigil doctor`
+/// (measured 2026-12-23).
+fn walk(dir: &Path, agent: Agent) -> impl Iterator<Item = walkdir::DirEntry> {
+    WalkDir::new(dir)
+        .into_iter()
+        .filter_entry(move |e| {
+            !(agent == Agent::Claude && e.depth() == 3 && e.file_name() != "subagents")
+        })
+        .filter_map(Result::ok)
+}
+
+/// True iff any transcript of `agent` under `dir` (by name, like
+/// `find -type f -name PAT`, wherever [`walk`] goes) was modified within the
+/// idle window measured from `now`. Missing/unreadable/empty dir -> false.
 ///
 /// ```text
 ///   secs        = idle_after_sec
@@ -113,15 +130,15 @@ pub fn recent_file(path: &Path, idle_after_sec: u32, now: i64) -> bool {
 ///
 /// We use STRICT `<` (the BSD `find -mmin -N` selects files strictly newer than
 /// N minutes). Short-circuits on the first matching recent file (mirrors
-/// `find ... -print -quit`). Fully recursive (no maxdepth), mirroring `find`.
-pub fn is_active(dir: &Path, pattern: AgentGlob, idle_after_sec: u32, now: i64) -> bool {
-    is_active_where(dir, pattern, idle_after_sec, now, |_| true)
+/// `find ... -print -quit`).
+pub fn is_active(dir: &Path, agent: Agent, idle_after_sec: u32, now: i64) -> bool {
+    is_active_where(dir, agent, idle_after_sec, now, |_| true)
 }
 
 /// The same bounded fallback, restricted to evidence the caller has not resolved.
 pub fn is_active_where(
     dir: &Path,
-    pattern: AgentGlob,
+    agent: Agent,
     idle_after_sec: u32,
     now: i64,
     eligible: impl Fn(&Path) -> bool,
@@ -130,7 +147,8 @@ pub fn is_active_where(
         return false;
     }
     let window = window_secs(idle_after_sec);
-    for entry in WalkDir::new(dir).into_iter().filter_map(Result::ok) {
+    let pattern = agent.pattern();
+    for entry in walk(dir, agent) {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -150,12 +168,13 @@ pub fn is_active_where(
 }
 
 /// Newest matching file mtime (unix secs) under `dir`, or None.
-pub fn latest_activity_mtime(dir: &Path, pattern: AgentGlob) -> Option<i64> {
+pub fn latest_activity_mtime(dir: &Path, agent: Agent) -> Option<i64> {
     if !dir.is_dir() {
         return None;
     }
     let mut latest: Option<i64> = None;
-    for entry in WalkDir::new(dir).into_iter().filter_map(Result::ok) {
+    let pattern = agent.pattern();
+    for entry in walk(dir, agent) {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -173,8 +192,8 @@ pub fn latest_activity_mtime(dir: &Path, pattern: AgentGlob) -> Option<i64> {
 }
 
 /// `now - latest_mtime`, or None when no matching file (diagnostics).
-pub fn latest_activity_age_secs(dir: &Path, pattern: AgentGlob, now: i64) -> Option<i64> {
-    latest_activity_mtime(dir, pattern).map(|m| now - m)
+pub fn latest_activity_age_secs(dir: &Path, agent: Agent, now: i64) -> Option<i64> {
+    latest_activity_mtime(dir, agent).map(|m| now - m)
 }
 
 /// Tri-state for status: None = dir absent; else Active/Idle from [`is_active`].
@@ -186,11 +205,11 @@ pub enum AgentState {
 }
 
 /// `vigil_agent_state`: `none` if dir absent, else active/idle.
-pub fn agent_state(dir: &Path, pattern: AgentGlob, idle_after_sec: u32, now: i64) -> AgentState {
+pub fn agent_state(dir: &Path, agent: Agent, idle_after_sec: u32, now: i64) -> AgentState {
     if !dir.is_dir() {
         return AgentState::None;
     }
-    if is_active(dir, pattern, idle_after_sec, now) {
+    if is_active(dir, agent, idle_after_sec, now) {
         AgentState::Active
     } else {
         AgentState::Idle
@@ -230,6 +249,44 @@ mod tests {
     }
 
     #[test]
+    fn claude_transcripts_are_a_sessions_file_and_its_subagents() {
+        let now = 1_000_000;
+        let tree = |files: &[&str]| {
+            let projects = tempfile::tempdir().unwrap();
+            for rel in files {
+                let f = projects.path().join(rel);
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(&f, b"x").unwrap();
+                set_mtime(&f, now);
+            }
+            projects
+        };
+        // What an agent leaves in a project directory is not a transcript.
+        let left = [
+            "p/scratch/step1/out.jsonl",
+            "p/scratch/out.jsonl",
+            "p/s1/tool-results/rows.jsonl",
+        ];
+        let projects = tree(&left);
+        assert!(!is_active(projects.path(), Agent::Claude, 300, now));
+        assert_eq!(latest_activity_mtime(projects.path(), Agent::Claude), None);
+        for transcript in [
+            "p/s1.jsonl",
+            "p/s1/subagents/agent-a.jsonl",
+            "p/s1/subagents/workflows/w1/agent-b.jsonl",
+        ] {
+            let projects = tree(&[&left[..], &[transcript]].concat());
+            assert!(
+                is_active(projects.path(), Agent::Claude, 300, now),
+                "{transcript}"
+            );
+        }
+        // Codex files its sessions by date, three directories down.
+        let sessions = tree(&["2026/12/23/rollout-a.jsonl"]);
+        assert!(is_active(sessions.path(), Agent::Codex, 300, now));
+    }
+
+    #[test]
     fn is_active_strict_less_than_window_boundary() {
         // window_secs(300) == 300; is_active uses STRICT `(now - m) < window`.
         // Place ONE matching file at a fixed mtime, then sweep `now` across the
@@ -244,7 +301,6 @@ mod tests {
         std::fs::write(&f, b"x").unwrap();
         let m: i64 = 1_000_000;
         set_mtime(&f, m);
-        let pat = Agent::Claude.pattern();
         let cases: &[(i64, bool, &str)] = &[
             (m, true, "now==mtime -> age 0 < 300"),
             (m + 299, true, "age 299 < 300"),
@@ -253,7 +309,7 @@ mod tests {
         ];
         for &(now, want, label) in cases {
             assert_eq!(
-                is_active(dir, pat, 300, now),
+                is_active(dir, Agent::Claude, 300, now),
                 want,
                 "is_active boundary: {label}"
             );

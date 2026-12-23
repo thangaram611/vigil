@@ -54,6 +54,12 @@ lives in `git log`; scope lives in [`ROADMAP.md`](./ROADMAP.md).
 - **`setup` and `reload` finish as the binary they just built.** The one on
   PATH is older than the source it installs, and it went on to render the plist
   and write the menu-bar shim, so a change to either took a second `reload`.
+- **Only transcripts are scanned.** A Claude project directory also holds
+  whatever an agent leaves there, and the scan for transcripts walked all of
+  it: 62,817 files for 231 transcripts, 1.3 s each time. That was every tick
+  with a Claude host not yet identified (an agent starting), and every `vigil
+  status` and `vigil doctor` (4.6 s and 6.3 s; now 0.5 s). The walk enters a
+  session's `subagents` directory and nothing else below a project.
 - **`stop` waits until the daemon is gone.** It gave up after 5 s and said
   "booted out"; a daemon slower than that to exit (it releases the hold first)
   was then found "already loaded" by `reload`, which started nothing and left

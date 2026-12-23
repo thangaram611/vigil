@@ -90,7 +90,10 @@ bytes after stat. These limits do not create a work-expiry timer.
 VS Code content-hash gate and uncertain demand. Exact working-session counts
 never come from multiplying a provider boolean by pidfile count. Recent-file
 fallback uses the configured idle window only for unresolved evidence and
-contributes at most one uncertain demand per provider. A currently owned
+contributes at most one uncertain demand per provider. It looks only where a
+transcript can be: under a Claude project that is `<session>.jsonl` and
+`<session>/subagents/`, not the rest of what an agent leaves there
+(`activity/scan.rs::walk`). A currently owned
 unfinished native lifecycle with ambiguous wait state retains uncertain demand
 until its matching end or ownership invalidation.
 

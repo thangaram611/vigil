@@ -124,7 +124,7 @@ fn is_active_scenarios() {
         (c.setup)(home.path());
         let sdir = session_dir_from_home(c.agent, home.path());
         assert_eq!(
-            is_active(&sdir, c.agent.pattern(), 300, now_unix()),
+            is_active(&sdir, c.agent, 300, now_unix()),
             c.want_active,
             "{}",
             c.label
@@ -137,7 +137,7 @@ fn agent_state_returns_none_when_dir_missing() {
     let home = tempfile::tempdir().unwrap();
     let sdir = session_dir_from_home(Agent::Copilot, home.path());
     assert_eq!(
-        agent_state(&sdir, Agent::Copilot.pattern(), 300, now_unix()),
+        agent_state(&sdir, Agent::Copilot, 300, now_unix()),
         AgentState::None
     );
 }
@@ -152,7 +152,7 @@ fn latest_activity_age_uses_newest_matching_file() {
     set_mtime(&old, 946684800);
     File::create(dir.join("rollout-new.jsonl")).unwrap(); // mtime now
     let sdir = session_dir_from_home(Agent::Codex, home.path());
-    let age = latest_activity_age_secs(&sdir, Agent::Codex.pattern(), now_unix()).unwrap();
+    let age = latest_activity_age_secs(&sdir, Agent::Codex, now_unix()).unwrap();
     assert!(
         (0..=60).contains(&age),
         "expected newest age <= 60s, got {age}"

@@ -569,7 +569,7 @@ impl ActivityCollector {
             });
             if scan::is_active_where(
                 &scan::session_dir_from_provider_home(root, agent),
-                agent.pattern(),
+                agent,
                 cfg.idle_after_sec,
                 now,
                 |path| {

@@ -505,7 +505,7 @@ fn provider_root(home: &str, session_dir: &Path, agent: Agent, now: i64) -> Prov
         home: home.to_string(),
         session_dir: session_dir.to_string_lossy().into_owned(),
         exists: session_dir.is_dir(),
-        latest_activity_age_secs: scan::latest_activity_age_secs(session_dir, agent.pattern(), now),
+        latest_activity_age_secs: scan::latest_activity_age_secs(session_dir, agent, now),
     }
 }
 

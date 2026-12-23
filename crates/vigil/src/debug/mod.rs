@@ -77,9 +77,8 @@ pub fn assemble(cfg: &VigilConfig, now: i64) -> DebugDump {
     let mut agent_views = Vec::new();
     for (agent, home) in agents {
         let dir = scan::session_dir_from_provider_home(Path::new(home), agent);
-        let pattern = agent.pattern();
         let exists = dir.is_dir();
-        let age = scan::latest_activity_age_secs(&dir, pattern, now);
+        let age = scan::latest_activity_age_secs(&dir, agent, now);
         agent_views.push(AgentView {
             agent: agent.token().to_string(),
             session_dir: dir.to_string_lossy().into_owned(),
