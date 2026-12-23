@@ -65,15 +65,15 @@ fn classify_scan_state_threshold_table() {
         ("missing boundary: age 15 > 14 => missing", true, Some("4242"), None, Some(now - 15), 5, 6, Missing, None),
         ("missing floor: wait0/tick0 age 11 > 10 => missing", true, Some("4242"), None, Some(now - 11), 0, 0, Missing, None),
         ("missing floor: wait0/tick0 age 10 == 10 => pending", true, Some("4242"), None, Some(now - 10), 0, 0, Pending, None),
-        ("fresh: pid match, age 2 < stale_after(15)", true, Some("4242"), Some(tick("4242", &(now - 2).to_string(), "5")), Some(now), 5, 6, Fresh, Some(2)),
-        ("stale: age 16 > stale_after(15)", true, Some("4242"), Some(tick("4242", &(now - 16).to_string(), "5")), Some(now), 5, 6, Stale, Some(16)),
-        ("stale boundary: age 15 == stale_after => fresh", true, Some("4242"), Some(tick("4242", &(now - 15).to_string(), "5")), Some(now), 5, 6, Fresh, Some(15)),
-        ("stale boundary: age 16 > 15 => stale", true, Some("4242"), Some(tick("4242", &(now - 16).to_string(), "5")), Some(now), 5, 6, Stale, Some(16)),
-        ("tick-file tick_secs=20 wins: age 30 < 45 => fresh", true, Some("4242"), Some(tick("4242", &(now - 30).to_string(), "20")), Some(now), 5, 6, Fresh, Some(30)),
+        ("fresh: pid match, age 2 < stale_after(60)", true, Some("4242"), Some(tick("4242", &(now - 2).to_string(), "5")), Some(now), 5, 6, Fresh, Some(2)),
+        ("fresh: a tick late on a busy Mac, age 27 < 60", true, Some("4242"), Some(tick("4242", &(now - 27).to_string(), "5")), Some(now), 5, 6, Fresh, Some(27)),
+        ("stale boundary: age 60 == stale_after => fresh", true, Some("4242"), Some(tick("4242", &(now - 60).to_string(), "5")), Some(now), 5, 6, Fresh, Some(60)),
+        ("stale boundary: age 61 > 60 => stale", true, Some("4242"), Some(tick("4242", &(now - 61).to_string(), "5")), Some(now), 5, 6, Stale, Some(61)),
+        ("tick-file tick_secs=40 wins: age 70 < 85 => fresh", true, Some("4242"), Some(tick("4242", &(now - 70).to_string(), "40")), Some(now), 5, 6, Fresh, Some(70)),
         ("pending: pid match but updated_at non-numeric", true, Some("4242"), None, Some(now), 5, 6, Pending, None),
     ];
     for (label, loaded, dpid, t, mtime, ct, wait, want_st, want_age) in &cases {
-        let (st, age) = classify_scan_state(*loaded, *dpid, t.as_ref(), *mtime, now, *ct, *wait);
+        let (st, age) = classify_scan_state(*loaded, *dpid, t.as_ref(), *mtime, now, 0, *ct, *wait);
         assert_eq!(st, *want_st, "{label}: state");
         assert_eq!(age, *want_age, "{label}: age");
     }
@@ -95,10 +95,27 @@ fn classify_scan_state_edge_cases_table() {
         ("malformed tick is unavailable", true, Some("4242"), None, Some(now), 20, 6, Pending, None),
     ];
     for (label, loaded, dpid, t, mtime, ct, wait, want_st, want_age) in &cases {
-        let (st, age) = classify_scan_state(*loaded, *dpid, t.as_ref(), *mtime, now, *ct, *wait);
+        let (st, age) = classify_scan_state(*loaded, *dpid, t.as_ref(), *mtime, now, 0, *ct, *wait);
         assert_eq!(st, *want_st, "{label}: state");
         assert_eq!(age, *want_age, "{label}: age");
     }
+    // A tick from before a sleep is fresh until the daemon has had its minute
+    // awake. The age stays the wall clock's: that is when it last checked.
+    let slept = tick("4242", &(now - 7200).to_string(), "5");
+    let scan = |woke_at| {
+        classify_scan_state(
+            true,
+            Some("4242"),
+            Some(&slept),
+            Some(now),
+            now,
+            woke_at,
+            5,
+            6,
+        )
+    };
+    assert_eq!(scan(now - 3), (Fresh, Some(7200)));
+    assert_eq!(scan(now - 61), (DaemonScanState::Stale, Some(7200)));
 }
 
 // The tick parser is shared with daemon, menu and refresh clients.
@@ -114,7 +131,7 @@ fn malformed_tick_is_not_partially_classified_as_fresh() {
     )
     .unwrap();
     assert_eq!(
-        CheckEngine::daemon_scan(&cfg, FIXED_NOW, &FakeProbe(true)),
+        CheckEngine::daemon_scan(&cfg, FIXED_NOW, 0, &FakeProbe(true)),
         (DaemonScanState::Pending, None)
     );
 }
@@ -237,6 +254,7 @@ fn json_clean_matches_golden_byte_for_byte() {
         &cfg,
         CheckMode::Status,
         FIXED_NOW,
+        0,
         &FakeProbe(false), // launchctl → not loaded (golden clean)
         &FakeSleep(0),     // golden $ROOT/sleepdisabled = 0
     );
@@ -277,6 +295,7 @@ fn json_assertions_ok_state_projects_holders() {
         &cfg,
         CheckMode::Status,
         FIXED_NOW,
+        0,
         &FakeProbe(false),
         &FakeSleep(0),
     );

@@ -2,8 +2,9 @@
 //!
 //! One frame is the whole menu: the menu-bar title (an eye, open while Vigil
 //! keeps the Mac awake), then what is happening and why, who is working, the
-//! power source, the three modes and the actions. It reads only the daemon tick
-//! and the mode file: no process scan, no `launchctl`, no helper round-trip.
+//! power source, the three modes and the actions. It reads only the daemon
+//! tick, the mode file and when the Mac last woke: no process scan, no
+//! `launchctl`, no helper round-trip.
 //!
 //! `--stream` runs as a SwiftBar streamable plugin: it prints a frame after a
 //! `~~~` line whenever the menu changes, so the menu follows the daemon within
@@ -48,11 +49,11 @@ pub(super) enum State {
 }
 
 impl State {
-    pub(super) fn of(tick: Option<&TickSnapshot>, now: i64) -> State {
+    pub(super) fn of(tick: Option<&TickSnapshot>, now: i64, woke_at: i64) -> State {
         let Some(t) = tick else {
             return State::Down;
         };
-        if now - t.updated_at > tick::stale_after(t.tick_secs.into()) {
+        if tick::stale(t, now, woke_at) {
             State::Down
         } else if t.engaged {
             State::Holding
@@ -289,6 +290,8 @@ pub(super) struct View<'a, Tz: TimeZone> {
     /// The mode file, so a click shows at once, before the daemon's next tick.
     pub(super) requested: Mode,
     pub(super) now: i64,
+    /// When the Mac last woke: see [`tick::stale`].
+    pub(super) woke_at: i64,
     pub(super) battery_floor: u32,
     /// This binary, for the actions.
     pub(super) exe: &'a str,
@@ -409,7 +412,7 @@ fn render<Tz: TimeZone>(v: &View<Tz>, blink: bool) -> String
 where
     Tz::Offset: std::fmt::Display,
 {
-    let state = State::of(v.tick, v.now);
+    let state = State::of(v.tick, v.now, v.woke_at);
     let face = Face::of(state, v.tick, v.requested);
     let live = v.tick.filter(|_| state != State::Down);
     let exe = v.exe;
@@ -558,11 +561,13 @@ pub fn run(stream: bool) -> ! {
             tick: tick.as_ref(),
             requested,
             now,
+            woke_at: tick::last_wake(),
             battery_floor: cfg.battery_floor_pct,
             exe: &exe,
             zone: &chrono::Local,
         };
-        let open = Face::of(State::of(view.tick, now), view.tick, requested) == Face::Open;
+        let state = State::of(view.tick, now, view.woke_at);
+        let open = Face::of(state, view.tick, requested) == Face::Open;
         (render(&view, blink), open)
     };
     if !stream {
@@ -634,6 +639,7 @@ mod tests {
             tick,
             requested,
             now: NOW,
+            woke_at: 0,
             battery_floor: 20,
             exe: "/a b/vigil",
             zone: &chrono::Utc,
@@ -679,10 +685,18 @@ mod tests {
             (
                 "stale tick",
                 Some(TickSnapshot {
-                    updated_at: NOW - 16,
+                    updated_at: NOW - 61,
                     ..tick()
                 }),
                 State::Down,
+            ),
+            (
+                "a tick late on a busy Mac",
+                Some(TickSnapshot {
+                    updated_at: NOW - 27,
+                    ..tick()
+                }),
+                State::Holding,
             ),
             ("engaged", Some(tick()), State::Holding),
             ("no agents", Some(idle.clone()), State::Idle),
@@ -738,8 +752,15 @@ mod tests {
             ("demand, nothing blocking", Some(released), State::Engaging),
         ];
         for (label, t, want) in cases {
-            assert_eq!(State::of(t.as_ref(), NOW), *want, "{label}");
+            assert_eq!(State::of(t.as_ref(), NOW, 0), *want, "{label}");
         }
+        // Asleep, the daemon could not tick: its last word stands on waking.
+        let slept = TickSnapshot {
+            updated_at: NOW - 7200,
+            ..tick()
+        };
+        assert_eq!(State::of(Some(&slept), NOW, NOW - 3), State::Holding);
+        assert_eq!(State::of(Some(&slept), NOW, NOW - 61), State::Down);
     }
 
     #[test]
@@ -981,7 +1002,7 @@ mod tests {
         );
         // A stale tick's agents and battery are not shown as current.
         let stale = TickSnapshot {
-            updated_at: NOW - 60,
+            updated_at: NOW - 61,
             on_battery: Some(true),
             sessions: vec![session("claude", None, Work::Working)],
             ..tick()

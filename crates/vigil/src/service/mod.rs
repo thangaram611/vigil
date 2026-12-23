@@ -204,7 +204,11 @@ pub fn user_agent_model(cfg: &VigilConfig) -> UserAgentPlist {
         ],
         run_at_load: true,
         keep_alive: true,
-        process_type: "Background".to_string(),
+        // Not `Background`: that is the lowest priority there is, and Vigil
+        // works while agents fill every core. One tick's work then took 0.6 to
+        // 6 s as `Background`, 1 to 3 s as `Standard` and 0.1 to 0.3 s as
+        // `Interactive` (measured 2026-12-23, load 46 to 64 on 15 cores).
+        process_type: "Interactive".to_string(),
         exit_timeout: 60,
         throttle_interval: 10,
         stdout_path: format!("{}/daemon.out.log", cfg.log_dir),

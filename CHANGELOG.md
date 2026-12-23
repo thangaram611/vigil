@@ -42,6 +42,15 @@ lives in `git log`; scope lives in [`ROADMAP.md`](./ROADMAP.md).
   keeps for the plugin now go too, and SwiftBar is quit. The app stays
   installed. The outro names what macOS keeps: launchd and Login Items records,
   and the lock helper's privacy grants.
+- **A busy Mac no longer reads as "Vigil is not running".** launchd ran the
+  daemon as a `Background` job, the lowest priority there is, so it was starved
+  whenever agents filled every core. It also waited between ticks by counting
+  fifty 100 ms sleeps, each of which ends late at that priority: 8 s for the 5 s
+  wait on a quiet Mac, 27 s on a busy one. The menu, `status` and `doctor` took
+  a tick older than 15 s for a stopped daemon. The daemon is now an
+  `Interactive` job, the wait is timed against the clock, and a tick is stale
+  after a minute awake: one from before a sleep is aged from the wake, so a
+  wake no longer reads as a stopped daemon until the next tick.
 - The mode's check mark follows its text. The native check made macOS reserve
   a column down the left of the whole menu.
 - The tick gains `changed_at`, `on_battery`, `battery_pct` and `sessions`.

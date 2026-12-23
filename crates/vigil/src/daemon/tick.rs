@@ -315,8 +315,42 @@ pub fn read(tick_file: &Path) -> Option<TickSnapshot> {
     parse(&std::fs::read_to_string(tick_file).ok()?)
 }
 
+/// How old a tick may grow before its daemon is taken for stopped. A tick is
+/// the wait and then the work, and the work can run long: a helper round trip
+/// has its own 10 s timeout, and a daemon starved of the CPU took 27 s over one
+/// tick (measured 2026-12-23, at background priority). A late tick is a busy
+/// Mac; a minute without one is a stopped daemon.
 pub fn stale_after(tick_secs: i64) -> i64 {
-    (tick_secs.saturating_mul(2).saturating_add(5)).max(15)
+    (tick_secs.saturating_mul(2).saturating_add(5)).max(60)
+}
+
+/// Whether the daemon behind `t` is taken for stopped: awake for longer than
+/// [`stale_after`] with no tick. A tick from before the Mac last woke is aged
+/// from the wake, because a sleeping daemon cannot write one: by the wall clock
+/// alone every wake reads as a stopped daemon until the next tick.
+pub fn stale(t: &TickSnapshot, now: i64, woke_at: i64) -> bool {
+    now - t.updated_at.max(woke_at) > stale_after(t.tick_secs.into())
+}
+
+/// When the Mac last woke from sleep, in epoch seconds: 0 if it has not slept
+/// since it started, or the kernel will not say.
+pub fn last_wake() -> i64 {
+    let mut woke = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut len = std::mem::size_of::<libc::timeval>();
+    // SAFETY: the kernel writes at most `len` bytes, the size of `woke`.
+    let read = unsafe {
+        libc::sysctlbyname(
+            c"kern.waketime".as_ptr(),
+            (&raw mut woke).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read == 0 { woke.tv_sec } else { 0 }
 }
 
 pub fn write_tick(tick_file: &Path, t: &TickSnapshot) -> io::Result<()> {
@@ -433,9 +467,31 @@ mod tests {
 
     #[test]
     fn stale_after_scales_and_has_floor() {
-        assert_eq!(stale_after(5), 15);
-        assert_eq!(stale_after(1), 15);
-        assert_eq!(stale_after(20), 45);
+        assert_eq!(stale_after(5), 60);
+        assert_eq!(stale_after(1), 60);
+        assert_eq!(stale_after(40), 85);
+    }
+
+    #[test]
+    fn a_tick_from_before_a_sleep_is_aged_from_the_wake() {
+        let now = 1_700_007_200;
+        let t = sample(); // written two hours before `now`
+        assert!(stale(&t, now, 0), "no sleep since: two hours old");
+        assert!(!stale(&t, now, now - 3), "woke 3 s ago: not yet late");
+        assert!(!stale(&t, now, now - 60), "woke a minute ago: the limit");
+        assert!(stale(&t, now, now - 61), "awake past the limit, no tick");
+        // A wake before the tick changes nothing.
+        let fresh = TickSnapshot {
+            updated_at: now - 2,
+            ..sample()
+        };
+        assert!(!stale(&fresh, now, now - 3600));
+    }
+
+    #[test]
+    fn the_last_wake_is_not_in_the_future() {
+        let now = chrono::Local::now().timestamp();
+        assert!((0..=now).contains(&last_wake()));
     }
 
     #[test]

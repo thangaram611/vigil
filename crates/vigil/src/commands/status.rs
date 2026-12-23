@@ -194,11 +194,12 @@ fn render_summary(snap: &StatusSnapshot, battery_floor: u32, now: i64) {
             .filter(|_| snap.cached_policy_identity_matches),
         requested: snap.mode,
         now,
+        woke_at: vigil::daemon::tick::last_wake(),
         battery_floor,
         exe: "",
         zone: &chrono::Local,
     };
-    let state = State::of(view.tick, now);
+    let state = State::of(view.tick, now, view.woke_at);
     let (title, details) = headline(&view, state);
     anstream::println!("  {title}");
     for detail in details {

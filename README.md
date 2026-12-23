@@ -216,7 +216,7 @@ open -a SwiftBar        # pick a plugin folder on first launch
 vigil setup             # writes vigil.1d.sh into that folder
 ```
 
-The plugin is a shim around `vigil menubar --stream`, a SwiftBar streamable plugin: one long-lived process that reads only the daemon's tick file and the mode file and prints the menu when it changes, so the menu follows the daemon within a second and never scans provider transcripts. `vigil reload` restarts it.
+The plugin is a shim around `vigil menubar --stream`, a SwiftBar streamable plugin: one long-lived process that reads only the daemon's tick file, the mode file and when the Mac last woke, and prints the menu when it changes, so the menu follows the daemon within a second and never scans provider transcripts. `vigil reload` restarts it.
 
 The menu runs only while Vigil does. `vigil stop`, or **Quit Vigil** in the menu, quits SwiftBar too, since SwiftBar puts up its own icon once no plugin is showing. `vigil start` opens SwiftBar again, and both come back at login. Any other SwiftBar plugin goes with it.
 

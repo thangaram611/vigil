@@ -165,6 +165,25 @@ pub fn act(
     }
 }
 
+/// One sleep of the wait between ticks: short, so a signal is answered well
+/// within launchd's ExitTimeOut.
+const SLICE: Duration = Duration::from_millis(100);
+
+/// Wait out `tick`, or less once `interrupted` says so. Timed against the
+/// clock, never by counting sleeps: a sleep may end late, and when the daemon
+/// ran at background priority fifty of them made a 5 s wait last 8 s on a quiet
+/// Mac and 27 s on a busy one (measured 2026-12-23).
+fn wait(tick: Duration, mut interrupted: impl FnMut() -> bool, mut sleep: impl FnMut(Duration)) {
+    let until = Instant::now() + tick;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || interrupted() {
+            return;
+        }
+        sleep(left.min(SLICE));
+    }
+}
+
 /// The resident daemon (§2.1.2). Owns the long-lived scanner + the power seams.
 pub struct Daemon {
     cfg: VigilConfig,
@@ -452,21 +471,13 @@ impl Daemon {
                 self.cleanup_and_exit();
             }
             self.tick();
-            // Interruptible sleep: poll the flag at 100ms granularity so a
-            // shutdown during the (default 5s) tick wait is honored promptly,
-            // well within launchd's ExitTimeOut=60 window.
-            let mut slept = 0u32;
-            let total_ms = tick_secs * 1000;
-            while slept < total_ms {
-                if self.shutdown.load(Ordering::SeqCst) {
-                    self.cleanup_and_exit();
-                }
-                if self.wakeup.swap(false, Ordering::SeqCst) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-                slept += 100;
-            }
+            // A signal ends the wait: INT/TERM to shut down, USR1 to tick now.
+            let (shutdown, wakeup) = (&self.shutdown, &self.wakeup);
+            wait(
+                Duration::from_secs(tick_secs.into()),
+                || shutdown.load(Ordering::SeqCst) || wakeup.swap(false, Ordering::SeqCst),
+                std::thread::sleep,
+            );
         }
     }
 

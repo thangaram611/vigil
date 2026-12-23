@@ -128,9 +128,13 @@ evaluation. New observed work can establish a new grace cycle.
   `~/Library/LaunchAgents/com.thangaram.vigil.plist`. Its `ProgramArguments` is
   the two-element `["<install_dir>/bin/vigil", "daemon"]` — the installed
   snapshot binary plus the hidden `daemon` subcommand, never invoked directly by
-  users. Keys: `RunAtLoad`, `KeepAlive`, `ProcessType=Background`,
+  users. Keys: `RunAtLoad`, `KeepAlive`, `ProcessType=Interactive`,
   `ExitTimeOut=60` (sized for the cleanup path: helper release, kill caffeinate,
-  drop baseline, release lock), `ThrottleInterval=10`. It carries a fixed
+  drop baseline, release lock), `ThrottleInterval=10`. `Interactive` because
+  the daemon works while agents fill every core, and `Background` is the lowest
+  priority there is: under a load of 46 to 64 on 15 cores one tick's work took
+  0.6 to 6 s as `Background`, 1 to 3 s as `Standard` and 0.1 to 0.3 s as
+  `Interactive` (measured 2026-12-23). It carries a fixed
   `EnvironmentVariables` dict (`PATH`, `VIGIL_STATE_DIR`, `VIGIL_LOG_DIR`);
   stdout/stderr go to `daemon.out.log` / `daemon.err.log` under the log dir.
 
@@ -202,6 +206,12 @@ The daemon collects processes once, updates/GCs identity records, evaluates the
 shared activity snapshot, applies guards/manual mode/grace, performs the power
 transition, then atomically writes the **post-action** tick. The interruptible
 wait honors INT/TERM and SIGUSR1; SIGUSR1 requests a wakeup, not proof of refresh.
+The wait is timed against the clock: counted as fifty 100 ms sleeps it ran 8 s
+on a quiet Mac and 27 s on a busy one, because at background priority every
+sleep ends late (measured 2026-12-23). Readers of the tick take the daemon for
+stopped only after a minute awake without one (`tick::stale`); a late tick is a
+busy Mac. A tick from before the Mac last woke (`kern.waketime`) is aged from
+the wake, since a sleeping daemon cannot write one.
 Recovery uses the same activity collector before retaining a leftover baseline.
 It does not restore old grace or recreate detached-work ownership from old files.
 

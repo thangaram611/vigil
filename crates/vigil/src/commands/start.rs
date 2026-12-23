@@ -136,7 +136,8 @@ pub fn wait_for_daemon_scan(cfg: &vigil::config::VigilConfig) {
     let probe = RealLoadProbe;
     for _ in 0..max_ticks {
         let now = super::now_unix();
-        let (state, age) = CheckEngine::daemon_scan(cfg, now, &probe);
+        let woke_at = vigil::daemon::tick::last_wake();
+        let (state, age) = CheckEngine::daemon_scan(cfg, now, woke_at, &probe);
         if state == DaemonScanState::Fresh {
             match age {
                 Some(a) => anstream::println!("  daemon scan: ready ({a}s ago)"),

@@ -8,8 +8,9 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::time::Duration;
 
-use super::{ActivityFlags, act, desired_hold};
+use super::{ActivityFlags, SLICE, act, desired_hold, wait};
 use crate::ipc::{HelperClient, IpcError, Response};
 use crate::power::PowerMachine;
 use crate::power::caffeinate::CaffeinateAssertion;
@@ -41,6 +42,36 @@ fn desired_hold_truth_table() {
         desired_hold(2, false, false, false),
         "multi-agent clear → hold"
     );
+}
+
+#[test]
+fn the_wait_between_ticks_is_timed_not_counted() {
+    // Every sleep runs three times as long as asked, as the daemon's do on a
+    // busy Mac. A wait that counted its sleeps would take all three.
+    let mut slept = Vec::new();
+    wait(
+        SLICE * 3,
+        || false,
+        |asked| {
+            slept.push(asked);
+            std::thread::sleep(asked * 3);
+        },
+    );
+    assert_eq!(slept, [SLICE]);
+}
+
+#[test]
+fn a_signal_ends_the_wait() {
+    let mut polls = 0;
+    wait(
+        Duration::from_secs(3600),
+        || {
+            polls += 1;
+            polls == 3
+        },
+        |_| {},
+    );
+    assert_eq!(polls, 3);
 }
 
 #[test]

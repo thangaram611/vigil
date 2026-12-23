@@ -109,16 +109,18 @@ fn is_numeric(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Classify the daemon scan state + age (§2.3.4). `now` and the pidfile mtime are
-/// supplied so the classifier is pure/testable. Returns `(state, age_secs)`;
-/// `age_secs` is `Some` only in the `Stale`/`Fresh` branches (when `updated_at`
-/// is numeric and the tick pid matches).
+/// Classify the daemon scan state + age (§2.3.4). `now`, the last wake and the
+/// pidfile mtime are supplied so the classifier is pure/testable. Returns
+/// `(state, age_secs)`; `age_secs` is `Some` only in the `Stale`/`Fresh`
+/// branches (when `updated_at` is numeric and the tick pid matches).
+#[allow(clippy::too_many_arguments)]
 fn classify_scan_state(
     loaded: bool,
     daemon_pid: Option<&str>,
     tick: Option<&TickSnapshot>,
     pidfile_mtime: Option<i64>,
     now: i64,
+    woke_at: i64,
     cfg_tick_secs: u32,
     wait_secs: u32,
 ) -> (DaemonScanState, Option<i64>) {
@@ -153,16 +155,9 @@ fn classify_scan_state(
     }
 
     // stale / fresh — pid matches and updated_at numeric.
-    let updated_val = tick.unwrap().updated_at;
-    let mut age = now - updated_val;
-    if age < 0 {
-        age = 0;
-    }
-    let tick_secs = tick
-        .map(|t| i64::from(t.tick_secs))
-        .unwrap_or(i64::from(cfg_tick_secs));
-    let stale_after = tick::stale_after(tick_secs);
-    if age > stale_after {
+    let tick = tick.unwrap();
+    let age = (now - tick.updated_at).max(0);
+    if tick::stale(tick, now, woke_at) {
         (DaemonScanState::Stale, Some(age))
     } else {
         (DaemonScanState::Fresh, Some(age))
@@ -279,7 +274,7 @@ impl CheckEngine {
     pub fn run(cfg: &VigilConfig, mode: CheckMode, now: i64) -> CheckReport {
         let probe = RealLoadProbe;
         let sleep = crate::power::pmset::MacSleepReader;
-        Self::run_with(cfg, mode, now, &probe, &sleep)
+        Self::run_with(cfg, mode, now, tick::last_wake(), &probe, &sleep)
     }
 
     /// Run with injected seams (the testable core). `mode` currently gates only
@@ -290,10 +285,11 @@ impl CheckEngine {
         cfg: &VigilConfig,
         _mode: CheckMode,
         now: i64,
+        woke_at: i64,
         probe: &P,
         sleep: &S,
     ) -> CheckReport {
-        let snapshot = Self::snapshot(cfg, now, probe, sleep);
+        let snapshot = Self::snapshot(cfg, now, woke_at, probe, sleep);
         // Doctor renders the installation checklist from this shared snapshot.
         CheckReport {
             checks: Vec::new(),
@@ -307,10 +303,12 @@ impl CheckEngine {
     /// Classify ONLY the daemon scan state (+age), reading the pidfile + tick
     /// file + the supplied load probe. Lightweight relative to [`Self::run`]
     /// (no helper IPC / pmset reads), so the `start` bounded first-scan wait can
-    /// call it in a tight 100ms poll loop (§2.3.5). Pure over `now` for testing.
+    /// call it in a tight 100ms poll loop (§2.3.5). Pure over `now` and the last
+    /// wake for testing.
     pub fn daemon_scan<P: LoadProbe>(
         cfg: &VigilConfig,
         now: i64,
+        woke_at: i64,
         probe: &P,
     ) -> (DaemonScanState, Option<i64>) {
         let loaded = probe.is_loaded(crate::service::USER_AGENT_LABEL);
@@ -324,6 +322,7 @@ impl CheckEngine {
             tick.as_ref(),
             pidfile_mtime,
             now,
+            woke_at,
             cfg.tick_secs,
             cfg.start_wait_secs,
         )
@@ -333,6 +332,7 @@ impl CheckEngine {
     fn snapshot<P: LoadProbe, S: crate::power::pmset::SleepReader>(
         cfg: &VigilConfig,
         now: i64,
+        woke_at: i64,
         probe: &P,
         sleep: &S,
     ) -> StatusSnapshot {
@@ -356,6 +356,7 @@ impl CheckEngine {
             tick.as_ref(),
             pidfile_mtime,
             now,
+            woke_at,
             cfg.tick_secs,
             cfg.start_wait_secs,
         );

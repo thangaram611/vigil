@@ -17,7 +17,7 @@
     <true/>
 
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>Interactive</string>
 
     <!-- ExitTimeOut: seconds launchd waits between SIGTERM and SIGKILL on stop.
          Default is system-defined (~20s on recent macOS) which is tight for our

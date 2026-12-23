@@ -24,11 +24,13 @@ pub fn run() -> ! {
                 tick: Some(&tick),
                 requested: vigil::mode::read(Path::new(&cfg.mode_file)),
                 now,
+                woke_at: vigil::daemon::tick::last_wake(),
                 battery_floor: cfg.battery_floor_pct,
                 exe: "",
                 zone: &chrono::Local,
             };
-            let (title, details) = headline(&view, State::of(view.tick, now));
+            let state = State::of(view.tick, now, view.woke_at);
+            let (title, details) = headline(&view, state);
             anstream::println!("{title} — {}", details.join(" · "));
             std::process::exit(0);
         }
