@@ -1,8 +1,50 @@
 # Changelog
 
-Vigil is a personal macOS tool: there are no version tags or releases, and none
-are planned. Everything below is history at a high level. Per-commit detail
-lives in `git log`; scope lives in [`ROADMAP.md`](./ROADMAP.md).
+A release is a tag `vX.Y.Z`, built by the Homebrew formula in
+[`thangaram611/homebrew-tap`](https://github.com/thangaram611/homebrew-tap).
+The sections below 0.1.0 are history at a high level, from before Vigil had
+releases. Per-commit detail lives in `git log`; scope lives in
+[`ROADMAP.md`](./ROADMAP.md).
+
+## 0.1.0 — 2026-12-24
+
+The first release. It holds everything below, and what it took to install Vigil
+without a source checkout.
+
+- **Vigil installs with Homebrew.** `brew install thangaram611/tap/vigil`, then
+  `vigil setup`. The formula builds from source on Apple Silicon with macOS 26
+  or later, the only kind of Mac Vigil has been measured on. Homebrew cannot
+  write `~/Library` or `/Library`, start a launchd job or run anything at
+  uninstall, so it installs the command and `vigil setup` installs what runs.
+- **`setup` and `reload` install the binaries beside the `vigil` that ran
+  them**: `libexec/bin` in the keg, `target/release` in a checkout. They built
+  with `cargo` from a checkout found above the executable, and failed without
+  one. A `vigil` in a checkout still builds first; any other never calls cargo.
+- **An upgrade waits for `vigil setup`, and says so.** `brew upgrade` replaces
+  the command; the daemon, the lock helper and the root helper stay as they
+  were until `setup` has run. `setup` records the `vigil` it installed from,
+  and what runs is compared with what sits beside it. When they differ the menu
+  bar shows `Update` and offers **Finish the update…**, and `status` and
+  `doctor` say that an update is ready. This also catches a `reload` that left
+  an older root helper running: `doctor` could not see that, and said `hold
+  lease: ok`.
+- **`brew uninstall` before `vigil uninstall` is visible, and recoverable.**
+  Homebrew cannot remove the root helper, the LaunchAgent or the newsyslog
+  rule. The menu bar shows `Removed` and offers **Uninstall…**, which runs the
+  installed copy's own `vigil uninstall`. Run from Homebrew, `vigil uninstall`
+  ends by naming `brew uninstall vigil`.
+- **Nothing links `vigil` onto `PATH`.** `setup` made `~/.local/bin/vigil`, a
+  link to the dev build, which would now hide the release. `uninstall` still
+  removes a link an earlier `setup` made, and only that: a link to
+  `target/release/vigil`. `VIGIL_BIN_LINK_DIR` and `VIGIL_REPO_ROOT` are gone.
+- **The privacy grant is the launching app's.** The README, `vigil uninstall`
+  and the architecture note said that `vigil-lock-helper` holds Input Monitoring
+  and Accessibility grants, and that the installed copy protects them. Measured
+  on macOS 27.2: macOS has no record for the helper, and `vigil lock` runs under
+  the Accessibility grant of the app that starts it. `vigil lock doctor` now
+  says which app to switch on.
+- The templates in `etc/` are gone. Nothing read them: the plists and the
+  newsyslog rule are rendered in Rust.
 
 ## Companion jobs and a plain menu — 2026-11-21
 
