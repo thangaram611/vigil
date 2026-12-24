@@ -716,3 +716,14 @@ Measured the same day:
   printed only an error, and exited 1 as well.
 - With admin rights switched off, `sudo -n -k -l` answered "a password is
   required".
+- `vigil upgrade`, from a dev build on the Mac that 0.1.3 was set up on, with
+  0.1.3 the newest: a real `brew update`, then "nothing to upgrade" and exit 0.
+  Homebrew updated itself, and nothing else changed.
+- The same with the formula in the tap's clone pointed, uncommitted, at a
+  tarball of `main` as version 0.1.3.1: `brew update` left the edit alone,
+  Vigil said that there was a newer version and stopped at the password, which
+  `VIGIL_TEST_NO_ADMIN` refused in sudo's place. Exit 1, and no build.
+
+Not yet run for real: the build, and the hand-over to the new version's
+`setup`. Both need the password. The tests play them with scripts
+(`tests/upgrade_cli.rs`).
