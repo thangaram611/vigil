@@ -67,6 +67,7 @@ pub fn run(args: Vec<OsString>) -> ! {
     }
     continue_as_built();
     super::require_package();
+    super::require_sudo_or_die("nothing was changed");
 
     let installer = MacosLaunchdInstaller::new();
 

@@ -381,8 +381,9 @@ The helper boundary is intentionally narrow:
 - the helper tracks active engagement separately from its retained baseline, so
   each fresh engage re-captures current system state and idle releases do not
   run `pmset`;
-- setup/uninstall may still prompt for admin access to install, bootstrap,
-  bootout, or remove root-owned files. Uninstall boots the helper out before it
+- setup/uninstall still need admin access to install, bootstrap, bootout, or
+  remove root-owned files. Both ask for it first (`sudo -v`) and change nothing
+  when it is refused. Uninstall boots the helper out before it
   looks at `SleepDisabled`, so that nothing can take the hold again. If Vigil's
   hold is still on then, it runs `sudo /usr/bin/pmset -a disablesleep 0`.
 
@@ -529,7 +530,7 @@ once a second and reads the two helpers again only when one was replaced;
 | What it finds | Menu | `status`, `doctor` |
 | --- | --- | --- |
 | The same directory, and the staged root helper running | nothing | `doctor`: `state: current` |
-| Another directory (after `brew upgrade`), or a root helper that is not the one staged (after a `reload`, or a `setup` that did not get its password) | `Update`, **Finish the update…** runs that `vigil`'s `setup` | "an update is ready", and that command |
+| Another directory (after `brew upgrade`), or a root helper that is not the one staged (after a `reload`) | `Update`, **Finish the update…** runs that `vigil`'s `setup` | "an update is ready", and that command |
 | Nothing, and the directory gone too: `brew uninstall` before `vigil uninstall` | `Removed`, **Uninstall…** runs the installed copy's `uninstall` | the command to run |
 
 Two things shaped this.

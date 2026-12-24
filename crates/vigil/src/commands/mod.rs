@@ -101,6 +101,21 @@ fn require_admin_allowed_or_die() {
     }
 }
 
+/// Ask `sudo` for the password before anything is changed, or die saying that
+/// nothing was. Asked at the first privileged step, a refusal (a wrong
+/// password, an account that may not use `sudo`) left the daemon stopped and
+/// half of an install or an uninstall done. The answer holds for the steps
+/// that follow.
+fn require_sudo_or_die(unchanged: &str) {
+    require_admin_allowed_or_die();
+    let asked = std::process::Command::new("sudo").arg("-v").status();
+    if !asked.is_ok_and(|status| status.success()) {
+        die(&format!(
+            "sudo refused, so {unchanged}. This needs an account that may use sudo."
+        ));
+    }
+}
+
 /// The `assert_vigil_tree_path` guard (bash `cmd_assert_vigil_tree_path`,
 /// `bin/vigil:82-90`) plus the Q4 hardening delta: reject paths under
 /// `~/Documents` (TCC). Returns `Err(message)` on rejection.

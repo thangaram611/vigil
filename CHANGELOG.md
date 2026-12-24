@@ -36,6 +36,13 @@ without a source checkout.
   Homebrew's `vigil` installed, `vigil uninstall` ends by naming `brew uninstall
   vigil`. While `brew upgrade` builds, its link is gone and the old keg is not:
   that is not a removal, and the menu says nothing.
+- **`setup` and `uninstall` ask for the password before they change anything.**
+  They asked at the first privileged step. A `sudo` that refused there, on an
+  account whose admin rights are switched off or after a wrong password, left
+  the daemon stopped and its binaries replaced under the old root helper, or an
+  uninstall half done after three prompts. Now `sudo -v` runs first: refused,
+  nothing is changed, and the command says so. An uninstall with nothing of
+  root's to remove asks for no password.
 - **Nothing links `vigil` onto `PATH`.** `setup` made `~/.local/bin/vigil`, a
   link to the dev build, which would now hide the release. `uninstall` still
   removes a link an earlier `setup` made, and only that: a link to

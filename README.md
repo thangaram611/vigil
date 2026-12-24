@@ -93,7 +93,7 @@ vigil setup
 vigil doctor
 ```
 
-Homebrew builds Vigil from source on your Mac. The formula accepts Apple Silicon on macOS 26 or later, the only kind of Mac Vigil has been measured on. `brew install` puts the `vigil` command on `PATH` and nothing else; `vigil setup` installs what runs, and asks for your password for the root helper.
+Homebrew builds Vigil from source on your Mac. The formula accepts Apple Silicon on macOS 26 or later, the only kind of Mac Vigil has been measured on. `brew install` puts the `vigil` command on `PATH` and nothing else; `vigil setup` installs what runs. It asks for your password first, for the root helper, and changes nothing if `sudo` refuses.
 
 `vigil setup --dry-run` prints the planned paths and touches nothing. Add `--verbose` to print generated plist and newsyslog bodies before installation.
 
@@ -124,7 +124,7 @@ vigil uninstall
 brew uninstall vigil
 ```
 
-In that order: Homebrew cannot remove the root helper, the LaunchAgent or the newsyslog rule, and has no step that could.
+In that order: Homebrew cannot remove the root helper, the LaunchAgent or the newsyslog rule, and has no step that could. `vigil uninstall` asks for your password first too, and removes nothing if `sudo` refuses.
 
 `vigil uninstall` removes everything Vigil installed: the helper, newsyslog entry, LaunchAgent, install and runtime state, logs under `~/Library/Logs/vigil`, `~/.config/vigil`, and the menu-bar plugin with the folders SwiftBar keeps for it. If the helper cannot end Vigil's hold, `uninstall` turns sleep back on itself. If sleep is disabled and that is not known to be Vigil's doing, it leaves that alone and says how to undo it. It quits SwiftBar but leaves the app installed (`brew uninstall --cask swiftbar` removes it).
 

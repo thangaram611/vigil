@@ -11,7 +11,7 @@
 //!   directory is an upgrade, waiting for `vigil setup`. Nothing at all, with
 //!   the directory gone too, is a package removed before `vigil uninstall`.
 //! - Is the root helper that runs the one that was staged? `reload` stages it
-//!   and cannot install it; a `setup` without its password does not either.
+//!   and cannot install it.
 //!
 //! Only installed files are read. The package is looked at by its path, never
 //! opened: the menu runs under SwiftBar, and macOS asks the user before an app
@@ -250,7 +250,7 @@ mod tests {
         // A `reload` from a build with another helper: staged, not installed.
         std::fs::write(mac.staged(), "vigil-root-helper 1b").unwrap();
         assert_eq!(of(&mac.cfg), Origin::Changed(mac.link.clone()));
-        // A `setup` that never got its password leaves none installed.
+        // None installed at all is no match either.
         std::fs::remove_file(&mac.cfg.root_helper).unwrap();
         assert_eq!(of(&mac.cfg), Origin::Changed(mac.link.clone()));
     }
