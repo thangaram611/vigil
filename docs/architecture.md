@@ -703,8 +703,9 @@ Read from Homebrew's source, 7.0.22, on 2026-12-24:
   link in `opt`, and an upgrade moves it to the new keg. Unlinking, which an
   upgrade does before it builds, leaves it. A keg that was not linked is
   upgraded without being linked.
-- `cleanup.rb`: the old keg is removed after an upgrade, unless
-  `HOMEBREW_NO_INSTALL_CLEANUP` is set.
+- `cleanup.rb`: the old keg is removed after an upgrade, unless cleanup is
+  switched off, for all (`HOMEBREW_NO_INSTALL_CLEANUP`) or for this formula
+  (`HOMEBREW_NO_CLEANUP_FORMULAE`).
 - `utils/sudo.sh`, `system_command.rb`, `sandbox.rb`: Homebrew resets sudo's
   timestamp only when one of its own commands first needs `sudo`. Building a
   formula does not, and a build has a terminal of its own. So the password given

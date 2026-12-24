@@ -270,16 +270,16 @@ mod tests {
         assert!(caffeinate.is_caffeinate_basename(ended));
         assert!(!caffeinate.is_caffeinate_basename(std::process::id()));
 
-        // Replaced: the pid is dropped, and the child waited for. This one ends
-        // by itself too, should the test stop before it is killed.
+        // Replaced: the pid is dropped, and the child waited for. The next one
+        // ends by itself, and is killed before anything can fail.
         let running = caffeinate
             .hold(std::process::Command::new("/bin/sleep").arg("30"))
             .unwrap();
-        assert!(comes_true(&|| !exists(ended)), "pid {ended} is a zombie");
-        assert!(!caffeinate.is_caffeinate_basename(ended));
-
+        let waited_for = comes_true(&|| !exists(ended));
         // Killed: the same.
         caffeinate.kill(running);
+        assert!(waited_for, "pid {ended} is a zombie");
+        assert!(!caffeinate.is_caffeinate_basename(ended));
         assert!(
             comes_true(&|| !exists(running)),
             "pid {running} is a zombie"
