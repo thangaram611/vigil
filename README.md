@@ -106,7 +106,7 @@ Homebrew builds Vigil from source on your Mac. The formula accepts Apple Silicon
 5. Installs and bootstraps the user LaunchAgent.
 6. Writes the SwiftBar menu-bar plugin, if SwiftBar has a plugin folder configured.
 
-launchd and the menu bar run the copy, never the Homebrew keg. An install therefore changes only when you run `vigil setup` (or `vigil reload`, which leaves the root helper alone and needs no password), and the root helper is a root-owned file outside Homebrew's prefix, which your user can write.
+launchd and the menu-bar plugin run the copy, never the Homebrew keg. An install therefore changes only when you run `vigil setup` (or `vigil reload`, which leaves the root helper alone and needs no password), and the root helper is a root-owned file outside Homebrew's prefix, which your user can write.
 
 ### Upgrade
 
@@ -115,7 +115,7 @@ brew upgrade vigil
 vigil setup
 ```
 
-`brew upgrade` replaces the command and leaves the daemon, the lock helper and the root helper as they were. Until `vigil setup` has run, the menu bar shows `Update` beside the eye and offers **Finish the update…**, and `vigil status` and `vigil doctor` say that an update is ready.
+`brew upgrade` replaces the command and leaves the daemon, the lock helper and the root helper as they were. From then until `vigil setup` has run, the menu bar shows `Update` beside the eye and offers **Finish the update…**, and `vigil status` and `vigil doctor` say that an update is ready.
 
 ### Uninstall
 

@@ -22,17 +22,20 @@ without a source checkout.
   one. A `vigil` in a checkout still builds first; any other never calls cargo.
 - **An upgrade waits for `vigil setup`, and says so.** `brew upgrade` replaces
   the command; the daemon, the lock helper and the root helper stay as they
-  were until `setup` has run. `setup` records the `vigil` it installed from,
-  and what runs is compared with what sits beside it. When they differ the menu
-  bar shows `Update` and offers **Finish the update…**, and `status` and
-  `doctor` say that an update is ready. This also catches a `reload` that left
-  an older root helper running: `doctor` could not see that, and said `hold
-  lease: ok`.
+  were until `setup` has run. `setup` records the `vigil` it installed from
+  and the directory that was in. When that `vigil` is in another directory, or
+  the root helper running is not the one staged, the menu bar shows `Update`
+  and offers **Finish the update…**, and `status` and `doctor` say that an
+  update is ready, with the command. The second half catches a `reload` that
+  left an older root helper running: `doctor` could not see that, and said
+  `hold lease: ok`.
 - **`brew uninstall` before `vigil uninstall` is visible, and recoverable.**
   Homebrew cannot remove the root helper, the LaunchAgent or the newsyslog
   rule. The menu bar shows `Removed` and offers **Uninstall…**, which runs the
-  installed copy's own `vigil uninstall`. Run from Homebrew, `vigil uninstall`
-  ends by naming `brew uninstall vigil`.
+  installed copy's own `vigil uninstall`. Run from Homebrew, or on what
+  Homebrew's `vigil` installed, `vigil uninstall` ends by naming `brew uninstall
+  vigil`. While `brew upgrade` builds, its link is gone and the old keg is not:
+  that is not a removal, and the menu says nothing.
 - **Nothing links `vigil` onto `PATH`.** `setup` made `~/.local/bin/vigil`, a
   link to the dev build, which would now hide the release. `uninstall` still
   removes a link an earlier `setup` made, and only that: a link to

@@ -3,9 +3,9 @@
 //! One frame is the whole menu: the menu-bar title (an eye, open while Vigil
 //! keeps the Mac awake), then what is happening and why, who is working, the
 //! power source, the three modes and the actions. It reads only the daemon
-//! tick, the mode file, when the Mac last woke, and whether the installed copy
-//! still matches the `vigil` it came from ([`vigil::origin`]): no process scan,
-//! no `launchctl`, no helper round-trip.
+//! tick, the mode file, when the Mac last woke, and whether the `vigil` this
+//! copy was installed from is still the same one ([`vigil::origin`]): no
+//! process scan, no `launchctl`, no helper round-trip.
 //!
 //! `--stream` runs as a SwiftBar streamable plugin: it prints a frame after a
 //! `~~~` line whenever the menu changes, so the menu follows the daemon within

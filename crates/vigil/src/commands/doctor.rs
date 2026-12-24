@@ -646,7 +646,7 @@ mod tests {
                 "after an upgrade",
                 Origin::Changed(brewed.clone()),
                 "/opt/homebrew/bin/vigil",
-                "run vigil setup",
+                "'/opt/homebrew/bin/vigil' setup",
             ),
             (
                 "the package removed first",

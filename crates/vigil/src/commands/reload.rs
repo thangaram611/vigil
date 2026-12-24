@@ -41,6 +41,7 @@ pub fn run(args: Vec<OsString>) -> ! {
 
     let cfg = load_config_or_exit();
     continue_as_built();
+    super::require_package();
 
     // The clack-style UI, bound once to the interactive gate. When false (--yes,
     // piped, CI) EVERY method falls back to the byte-frozen plain lines below —

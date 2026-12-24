@@ -251,7 +251,11 @@ fn continue_as_built() {
 fn install_notice(origin: &vigil::origin::Origin, cfg: &VigilConfig) -> Option<String> {
     use vigil::origin::Origin;
     match origin {
-        Origin::Changed(_) => Some("an update is ready (run vigil setup)".into()),
+        // By its path: `vigil` on `PATH` may be another one than was installed.
+        Origin::Changed(vigil) => Some(format!(
+            "an update is ready; to finish it: '{}' setup",
+            vigil.display()
+        )),
         Origin::Gone(_) => Some(format!(
             "the vigil command was removed; to remove what it installed: '{}/bin/vigil' uninstall",
             cfg.install_dir
@@ -265,6 +269,30 @@ fn running_vigil() -> Result<std::path::PathBuf, String> {
     std::env::current_exe()
         .and_then(std::path::absolute)
         .map_err(|e| format!("could not find the running vigil: {e}"))
+}
+
+/// The three binaries of a package, by file name.
+const BINARIES: [&str; 3] = ["vigil", "vigil-root-helper", "vigil-lock-helper"];
+
+/// The directory `vigil` is in, if both helpers are there with it.
+fn package(vigil: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let from = vigil::origin::beside(vigil)
+        .map_err(|e| format!("could not find the directory of {}: {e}", vigil.display()))?;
+    match BINARIES.iter().find(|name| !from.join(name).is_file()) {
+        Some(name) => Err(format!(
+            "{} is missing: vigil installs the three binaries of its package, and this one is incomplete",
+            from.join(name).display()
+        )),
+        None => Ok(from),
+    }
+}
+
+/// Die unless the running `vigil` is a whole package. `setup` and `reload` ask
+/// before they stop or replace anything.
+fn require_package() {
+    if let Err(e) = running_vigil().and_then(|vigil| package(&vigil)) {
+        die(&e);
+    }
 }
 
 /// Copy the three binaries beside the running `vigil` into `{install}/bin`,
@@ -282,8 +310,7 @@ fn cmd_sync_install(cfg: &VigilConfig, ui: tui::Tui) -> Result<(), String> {
 
 /// [`cmd_sync_install`] from the binaries beside `vigil`.
 fn sync_install(cfg: &VigilConfig, vigil: &std::path::Path, ui: tui::Tui) -> Result<(), String> {
-    let from = vigil::origin::beside(vigil)
-        .ok_or_else(|| format!("could not find the directory of {}", vigil.display()))?;
+    let from = package(vigil)?;
     let install_bin = format!("{}/bin", cfg.install_dir);
     let install_lib = format!("{}/lib", cfg.install_dir);
     std::fs::create_dir_all(&install_bin)
@@ -294,11 +321,12 @@ fn sync_install(cfg: &VigilConfig, vigil: &std::path::Path, ui: tui::Tui) -> Res
 
     // The root helper is only staged here: `cmd_install_root_helper`
     // sudo-installs the staged copy into the root tree.
-    for (name, what, done) in [
-        ("vigil", "daemon", "installed to"),
-        ("vigil-root-helper", "root helper", "staged to"),
-        ("vigil-lock-helper", "lock helper", "installed to"),
-    ] {
+    let said = [
+        ("daemon", "installed to"),
+        ("root helper", "staged to"),
+        ("lock helper", "installed to"),
+    ];
+    for (name, (what, done)) in BINARIES.into_iter().zip(said) {
         let src = from.join(name);
         let dst = format!("{install_bin}/{name}");
         install_binary(&src, &dst, 0o755).map_err(|e| format!("failed to install {name}: {e}"))?;
@@ -454,7 +482,7 @@ mod tests {
     /// A package as Homebrew lays it out: the binaries in one directory, and
     /// `vigil` reached through a link elsewhere. No cargo, no checkout.
     #[test]
-    fn sync_installs_the_binaries_beside_vigil_and_records_it() {
+    fn sync_installs_the_whole_package_beside_vigil_and_records_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name);
         let mut cfg = vigil::config::load(path("absent").to_str().unwrap(), None).unwrap();
@@ -490,12 +518,15 @@ mod tests {
         sync_install(&cfg, &path("install/bin/vigil"), ui).unwrap();
         assert_eq!(vigil::origin::recorded(&cfg), Some(vigil.clone()));
 
-        // A package without one of its helpers installs nothing more.
+        // A package without one of its helpers installs nothing at all.
+        std::fs::write(package.join("vigil"), "another vigil").unwrap();
         std::fs::remove_file(package.join("vigil-lock-helper")).unwrap();
         let error = sync_install(&cfg, &vigil, ui).unwrap_err();
         assert!(
             error.contains("vigil-lock-helper") && error.contains("is missing"),
             "{error}"
         );
+        let installed = std::fs::read_to_string(path("install/bin/vigil")).unwrap();
+        assert_eq!(installed, "vigil");
     }
 }

@@ -66,6 +66,7 @@ pub fn run(args: Vec<OsString>) -> ! {
         std::process::exit(0);
     }
     continue_as_built();
+    super::require_package();
 
     let installer = MacosLaunchdInstaller::new();
 
@@ -387,7 +388,7 @@ fn installs_from() -> String {
     }
     super::running_vigil()
         .ok()
-        .and_then(|vigil| vigil::origin::beside(&vigil))
+        .and_then(|vigil| vigil::origin::beside(&vigil).ok())
         .map(|dir| dir.display().to_string())
         .unwrap_or_else(|| "(the directory of the running vigil)".to_string())
 }

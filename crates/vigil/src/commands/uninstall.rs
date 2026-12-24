@@ -49,7 +49,7 @@ fn remove_dev_link(link: &std::path::Path) -> bool {
 /// True if `vigil` is in a Homebrew keg, `<prefix>/Cellar/vigil/<version>/`:
 /// what `brew uninstall vigil` removes, and `vigil uninstall` cannot.
 fn in_homebrew(vigil: &std::path::Path) -> bool {
-    let Some(dir) = vigil::origin::beside(vigil) else {
+    let Ok(dir) = vigil::origin::beside(vigil) else {
         return false;
     };
     let mut parts = dir.components().map(|part| part.as_os_str());
@@ -159,8 +159,12 @@ pub fn run(args: Vec<OsString>) -> ! {
     }
 
     let installer = MacosLaunchdInstaller::new();
-    // Read before the install dir goes, and the record with it.
-    let homebrew = vigil::origin::recorded(&cfg).is_some_and(|vigil| in_homebrew(&vigil));
+    // Homebrew's, if this `vigil` or the one that installed is in a keg. Read
+    // before the install dir goes, and the record with it.
+    let homebrew = [vigil::origin::recorded(&cfg), std::env::current_exe().ok()]
+        .iter()
+        .flatten()
+        .any(|vigil| in_homebrew(vigil));
     // Read before the daemon stops: that clears both.
     let recorded = recorded_hold(
         std::fs::read_to_string(&cfg.baseline_file).ok().as_deref(),

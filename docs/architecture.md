@@ -487,8 +487,9 @@ The root helper's tree lives separately under `VIGIL_ROOT =
 
 ## Why what runs is a copy
 
-`brew install` puts a `vigil` command on `PATH`. launchd, the menu bar and
-`vigil lock` never run it. `vigil setup` copies the three binaries that sit
+`brew install` puts a `vigil` command on `PATH`. launchd and the menu-bar
+plugin never run it, and `vigil lock` starts the copy's lock helper. `vigil
+setup` copies the three binaries that sit
 beside the `vigil` you ran (`libexec/bin` in the Homebrew keg, `target/release`
 in a checkout) into `install_dir` (default `~/Library/Application
 Support/vigil/`), installs the root helper from there into the root tree, and
@@ -516,18 +517,34 @@ record of its own, and that record names its path and exact hash: a probe run
 that way was denied and recorded as `cdhash H"…"`. Nothing in Vigil runs the
 helper that way.
 
-`setup` and `reload` record the `vigil` they were run from, as given
-(`/opt/homebrew/bin/vigil`, links and all), in `<install_dir>/installed-from`.
-`origin.rs` compares what runs (the daemon and lock helper in `install_dir`,
-the root helper in the root tree) byte for byte with the three binaries beside
-that `vigil`. The menu asks once a second and reads the files again only when
-one was replaced; `status` and `doctor` ask when run.
+`setup` and `reload` refuse a `vigil` without both helpers beside it, before
+they stop anything. They record two lines in `<install_dir>/installed-from`:
+the `vigil` they were run from, as given (`/opt/homebrew/bin/vigil`, links and
+all), and the directory it was really in (`…/Cellar/vigil/0.1.0/libexec/bin`).
+`origin.rs` asks where the first leads today, and whether the root helper in
+the root tree is byte for byte the one staged in `install_dir`. The menu asks
+once a second and reads the two helpers again only when one was replaced;
+`status` and `doctor` ask when run.
 
 | What it finds | Menu | `status`, `doctor` |
 | --- | --- | --- |
-| They match | nothing | `doctor`: `state: current` |
-| They differ: after `brew upgrade`, or after a `reload` that left an older root helper | `Update`, **Finish the update…** runs that `vigil`'s `setup` | "an update is ready (run vigil setup)" |
-| That `vigil` is gone: `brew uninstall` before `vigil uninstall` | `Removed`, **Uninstall…** runs the installed copy's `uninstall` | the command to run |
+| The same directory, and the staged root helper running | nothing | `doctor`: `state: current` |
+| Another directory (after `brew upgrade`), or a root helper that is not the one staged (after a `reload`, or a `setup` that did not get its password) | `Update`, **Finish the update…** runs that `vigil`'s `setup` | "an update is ready", and that command |
+| Nothing, and the directory gone too: `brew uninstall` before `vigil uninstall` | `Removed`, **Uninstall…** runs the installed copy's `uninstall` | the command to run |
+
+Two things shaped this.
+
+- **The package is looked at, never opened.** The menu is a child of SwiftBar,
+  and macOS asks the user before an app reads a file in `~/Documents`, where a
+  checkout may be. Resolving a path there and asking whether a directory exists
+  needs no grant: a process with none did both (measured 2026-12-24, macOS
+  27.2). The price is that binaries replaced in place, by a rebuild in a
+  checkout or `brew reinstall`, go unnoticed until the next `setup` or `reload`.
+- **A missing link is not a removal.** `brew upgrade` unlinks the old keg
+  before it builds the new one and removes it only after linking that
+  (`install/formula_installers.rb`, Homebrew 7.0). For the minutes between,
+  `/opt/homebrew/bin/vigil` does not exist and the recorded directory does: the
+  menu says nothing.
 
 A `vigil` in a checkout builds the workspace first (`cargo build --release`)
 and continues as the `vigil` just built: the binary you ran is older than the
@@ -537,5 +554,5 @@ as it is and never calls cargo. Nothing links a dev build onto `PATH`.
 
 `vigil reload` copies the daemon and the lock helper again, re-renders the
 plist and goes bootout→bootstrap, never `kickstart -k`. It stages the root
-helper but cannot install it, having no password: the menu then says `Update`
-until `setup` has run.
+helper but cannot install it, having no password: when the one running is
+another, the menu says `Update` until `setup` has run.
