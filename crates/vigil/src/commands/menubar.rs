@@ -410,14 +410,14 @@ pub(super) fn power(
 }
 
 /// What the installed copy needs from its user: the word for the menu bar, the
-/// symbol and its tint, what happened, and the one thing to do about it with
-/// the `vigil` that does it and its argument.
+/// symbol and its tint, the one thing to do about it with the `vigil` that
+/// does it and its argument, and why.
 struct Notice<'a> {
     word: &'static str,
     symbol: &'static str,
     tint: &'static str,
-    lines: [&'static str; 2],
     action: (&'static str, &'a str, &'static str),
+    why: &'static str,
 }
 
 /// The notice for `origin`, if it calls for one. An upgrade is finished by the
@@ -429,21 +429,15 @@ fn notice<'a>(origin: &'a Origin, exe: &'a str) -> Option<Notice<'a>> {
             word: "Update",
             symbol: "arrow.down.circle.fill",
             tint: INK,
-            lines: [
-                "An update is ready",
-                "This Mac still runs the copy installed before",
-            ],
             action: ("Finish the update…", vigil.to_str()?, "setup"),
+            why: "An update is ready · this Mac still runs the copy installed before",
         }),
         Origin::Gone(_) => Some(Notice {
             word: "Removed",
             symbol: "exclamationmark.triangle.fill",
             tint: ORANGE,
-            lines: [
-                "The vigil command was removed",
-                "What it installed is still running",
-            ],
             action: ("Uninstall…", exe, "uninstall"),
+            why: "The vigil command was removed · what it installed is still running",
         }),
         Origin::Current(_) | Origin::Unknown => None,
     }
@@ -495,19 +489,17 @@ where
         );
     }
     if let Some(notice) = &notice {
-        let [what, why] = notice.lines;
+        // The row with the symbol is the action. SwiftBar lights up every row
+        // that has a colour, so a headline above the action looked like a
+        // second button, and did nothing.
         let (label, vigil, argument) = notice.action;
         o.push_str("---\n");
         let _ = writeln!(
             o,
-            ":{}: {what} | sfcolor={} color={INK}",
+            ":{}: {label} | sfcolor={} color={INK} bash=\"{vigil}\" param0={argument} terminal=true",
             notice.symbol, notice.tint
         );
-        let _ = writeln!(o, "{why} | size=12 color={QUIET}");
-        let _ = writeln!(
-            o,
-            "{label} | bash=\"{vigil}\" param0={argument} terminal=true"
-        );
+        let _ = writeln!(o, "{} | size=12 color={QUIET}", notice.why);
     }
 
     if let Some(t) = live {
@@ -1073,13 +1065,14 @@ mod tests {
         );
         assert_eq!(title(&update), "2 · Update | sfimage=eye.fill");
         assert_eq!(top(&update), ["Staying awake", "2 agents are working"]);
+        // The row that draws the eye is the one that acts. A headline above the
+        // action lit up under the pointer like it, and did nothing when clicked.
         let section: Vec<_> = update.split("---\n").nth(2).unwrap().lines().collect();
         assert_eq!(
             section,
             [
-                ":arrow.down.circle.fill: An update is ready | sfcolor=#1D1D1F,#F5F5F7 color=#1D1D1F,#F5F5F7",
-                "This Mac still runs the copy installed before | size=12 color=#6E6E73,#98989D",
-                "Finish the update… | bash=\"/opt/home brew/bin/vigil\" param0=setup terminal=true",
+                ":arrow.down.circle.fill: Finish the update… | sfcolor=#1D1D1F,#F5F5F7 color=#1D1D1F,#F5F5F7 bash=\"/opt/home brew/bin/vigil\" param0=setup terminal=true",
+                "An update is ready · this Mac still runs the copy installed before | size=12 color=#6E6E73,#98989D",
             ]
         );
 
@@ -1093,9 +1086,8 @@ mod tests {
         assert_eq!(
             section,
             [
-                ":exclamationmark.triangle.fill: The vigil command was removed | sfcolor=#C25A00,#FF9F0A color=#1D1D1F,#F5F5F7",
-                "What it installed is still running | size=12 color=#6E6E73,#98989D",
-                "Uninstall… | bash=\"/a b/vigil\" param0=uninstall terminal=true",
+                ":exclamationmark.triangle.fill: Uninstall… | sfcolor=#C25A00,#FF9F0A color=#1D1D1F,#F5F5F7 bash=\"/a b/vigil\" param0=uninstall terminal=true",
+                "The vigil command was removed · what it installed is still running | size=12 color=#6E6E73,#98989D",
             ]
         );
 
