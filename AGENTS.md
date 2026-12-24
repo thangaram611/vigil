@@ -37,7 +37,7 @@ Single-user repo: commit to `main`, no feature branches. Latest crate versions, 
 A release is a tag `vX.Y.Z` on `main`, a GitHub release with its notes and no files, and `Formula/vigil.rb` in `thangaram611/homebrew-tap` pointing at the tag's tarball. Between releases `crates/vigil/Cargo.toml` carries the next version with `-dev`. Ask before each step that publishes: the push, the tag, the release, the tap.
 
 1. Drop `-dev` from the version, `cargo build` for `Cargo.lock`, and give the CHANGELOG a `## X.Y.Z — date` section. Run the suite. Commit.
-2. Rehearse the formula before anything is public, from a tarball of `HEAD`: [`docs/release.md`](./docs/release.md) has the commands.
-3. `git push origin main`, `git tag vX.Y.Z`, `git push origin vX.Y.Z`, then `gh release create vX.Y.Z` with the CHANGELOG section as its notes.
-4. In the tap, set `url` and `sha256` in `Formula/vigil.rb`. `brew upgrade vigil` (or `brew install thangaram611/tap/vigil`), `brew test vigil` and `brew audit --strict vigil` must pass before the tap is pushed.
-5. Set the next version with `-dev`. Commit.
+2. `git push origin main`, `git tag vX.Y.Z`, `git push origin vX.Y.Z`, then `gh release create vX.Y.Z` with the CHANGELOG section as its notes.
+3. In the tap's clone, `$(brew --repository thangaram611/tap)`, set `url` and `sha256` in `Formula/vigil.rb` (`curl -L <url> | shasum -a 256`). Homebrew reads that clone, so the formula is tested before anyone else can get it: with `HOMEBREW_NO_AUTO_UPDATE=1`, `brew upgrade vigil`, `brew test vigil` and `brew audit --strict vigil` must pass. Then commit `vigil X.Y.Z` and push the tap. The build takes Homebrew's `rust`, which brings `llvm`: about 2 GB.
+4. The menu says `Update`. The user runs `vigil setup`, and `vigil doctor` must then say `state: current`.
+5. Set the next version with `-dev`. Commit and push.
