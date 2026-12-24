@@ -208,8 +208,12 @@ impl<I: HelperClient, C: CaffeinateAssertion, S: SleepReader> PowerMachine<'_, I
     }
 
     /// Kill + clear the caffeinate child (best-effort). Used by both releases.
+    /// Only a `caffeinate` is killed: one that timed out since the last tick
+    /// is gone, and its pid may be another process's by now.
     fn kill_caffeinate(&self) {
-        if let Some(pid) = self.caffeinate_pid() {
+        if let Some(pid) = self.caffeinate_pid()
+            && self.caffeinate.is_caffeinate_basename(pid)
+        {
             self.caffeinate.kill(pid);
         }
         let _ = std::fs::remove_file(&self.caffeinate_pidfile);
@@ -725,6 +729,26 @@ mod tests {
             .unwrap();
         assert_ne!(old_pid, new_pid, "reconcile respawned a new caffeinate");
         assert!(m.caffeinate_alive());
+    }
+
+    /// A `caffeinate` that timed out has been waited for, so its pid may be
+    /// another process's when the release comes.
+    #[test]
+    fn a_release_does_not_kill_a_reused_non_caffeinate_pid() {
+        const IMPOSTOR: u32 = 424242;
+        for soft in [false, true] {
+            let h = Harness::new(1);
+            let m = h.machine();
+            h.caffeinate.plant_impostor(IMPOSTOR);
+            std::fs::write(&h.caffeinate_pidfile, format!("{IMPOSTOR}\n")).unwrap();
+            if soft {
+                m.soft_release();
+            } else {
+                m.full_release();
+            }
+            assert!(!h.caffeinate.killed.borrow().contains(&IMPOSTOR));
+            assert!(!h.caffeinate_pidfile.exists(), "the stale pid is forgotten");
+        }
     }
 
     #[test]
