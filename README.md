@@ -46,7 +46,7 @@ There is no shell daemon and no `bin/` or `lib/` shell tree.
 | Release policy | 30-second grace after observed automatic demand ends; safety guards and manual-off bypass it. |
 | Baseline | Restores the prior `SleepDisabled` state instead of clobbering another tool. |
 | Runtime privilege | Normal runtime does not execute `sudo`; power transitions go through the installed root helper. |
-| Install model | `vigil setup` copies an install snapshot into `~/Library/Application Support/vigil/bin/` for launchd/TCC stability and links the dev build onto `PATH`. |
+| Install model | Homebrew installs the `vigil` command. `vigil setup` copies what runs into `~/Library/Application Support/vigil/bin/` and `/Library/Application Support/vigil/`, and nothing changes that copy until `setup` runs again. |
 
 ## Agent Coverage
 
@@ -87,40 +87,54 @@ Deferred surfaces, including standalone GitHub Copilot.app and Antigravity/Gemin
 ## Install
 
 ```bash
-git clone https://github.com/thangaram611/vigil.git
-cd vigil
-
-cargo build --release
-./target/release/vigil setup --dry-run
-./target/release/vigil setup
+brew install thangaram611/tap/vigil
+vigil setup --dry-run
+vigil setup
 vigil doctor
 ```
+
+Homebrew builds Vigil from source on your Mac. The formula accepts Apple Silicon on macOS 26 or later, the only kind of Mac Vigil has been measured on. `brew install` puts the `vigil` command on `PATH` and nothing else; `vigil setup` installs what runs, and asks for your password for the root helper.
 
 `vigil setup --dry-run` prints the planned paths and touches nothing. Add `--verbose` to print generated plist and newsyslog bodies before installation.
 
 `vigil setup` performs these steps:
 
 1. Creates user state and log directories.
-2. Builds and copies `vigil` plus `vigil-lock-helper` into `~/Library/Application Support/vigil/bin/`.
+2. Copies `vigil`, `vigil-lock-helper` and `vigil-root-helper` from beside the `vigil` you ran into `~/Library/Application Support/vigil/bin/`, and records where they came from.
 3. Installs the root LaunchDaemon helper and its per-user IPC directory matrix.
 4. Installs `/etc/newsyslog.d/vigil.conf` to rotate the daemon's and the root helper's log.
 5. Installs and bootstraps the user LaunchAgent.
 6. Writes the SwiftBar menu-bar plugin, if SwiftBar has a plugin folder configured.
 
-After setup, `vigil` is available on `PATH` through `~/.local/bin/vigil`, a symlink to the dev build. The LaunchAgent still runs the copied install snapshot, which is required because macOS TCC grants are tied to the executable path and signature. Override the link directory with `VIGIL_BIN_LINK_DIR`.
+launchd and the menu bar run the copy, never the Homebrew keg. An install therefore changes only when you run `vigil setup` (or `vigil reload`, which leaves the root helper alone and needs no password), and the root helper is a root-owned file outside Homebrew's prefix, which your user can write.
 
-Useful install commands:
+### Upgrade
 
 ```bash
-vigil setup --dry-run --verbose
-vigil setup --yes
-vigil reload
-vigil uninstall
+brew upgrade vigil
+vigil setup
 ```
 
-`vigil uninstall` removes everything Vigil installed: the helper, newsyslog entry, LaunchAgent, install and runtime state, logs under `~/Library/Logs/vigil`, `~/.config/vigil`, the `~/.local/bin/vigil` symlink, and the menu-bar plugin with the folders SwiftBar keeps for it. If the helper cannot end Vigil's hold, `uninstall` turns sleep back on itself. If sleep is disabled and that is not known to be Vigil's doing, it leaves that alone and says how to undo it. It quits SwiftBar but leaves the app installed (`brew uninstall --cask swiftbar` removes it). To reinstall, run `./target/release/vigil setup` from the checkout.
+`brew upgrade` replaces the command and leaves the daemon, the lock helper and the root helper as they were. Until `vigil setup` has run, the menu bar shows `Update` beside the eye and offers **Finish the update…**, and `vigil status` and `vigil doctor` say that an update is ready.
 
-macOS keeps a few records of its own that no command removes one by one: launchd's enable overrides, Login Items records, and any Input Monitoring or Accessibility grant for `vigil-lock-helper`, which you can remove in System Settings → Privacy & Security.
+### Uninstall
+
+```bash
+vigil uninstall
+brew uninstall vigil
+```
+
+In that order: Homebrew cannot remove the root helper, the LaunchAgent or the newsyslog rule, and has no step that could.
+
+`vigil uninstall` removes everything Vigil installed: the helper, newsyslog entry, LaunchAgent, install and runtime state, logs under `~/Library/Logs/vigil`, `~/.config/vigil`, and the menu-bar plugin with the folders SwiftBar keeps for it. If the helper cannot end Vigil's hold, `uninstall` turns sleep back on itself. If sleep is disabled and that is not known to be Vigil's doing, it leaves that alone and says how to undo it. It quits SwiftBar but leaves the app installed (`brew uninstall --cask swiftbar` removes it).
+
+If `brew uninstall vigil` ran first, everything keeps running. The menu bar shows `Removed` and offers **Uninstall…**, and the installed copy still does the job:
+
+```bash
+"$HOME/Library/Application Support/vigil/bin/vigil" uninstall
+```
+
+macOS keeps a few records of its own that no command removes one by one: launchd's enable overrides and Login Items records. `vigil lock` holds no privacy grant of its own to leave behind: it runs under the Accessibility grant of the app that starts it, your terminal or SwiftBar, and that grant stays with the app.
 
 ## Daily Use
 
@@ -216,7 +230,7 @@ open -a SwiftBar        # pick a plugin folder on first launch
 vigil setup             # writes vigil.1d.sh into that folder
 ```
 
-The plugin is a shim around `vigil menubar --stream`, a SwiftBar streamable plugin: one long-lived process that reads only the daemon's tick file, the mode file and when the Mac last woke, and prints the menu when it changes, so the menu follows the daemon within a second and never scans provider transcripts. `vigil reload` restarts it.
+The plugin is a shim around `vigil menubar --stream`, a SwiftBar streamable plugin: one long-lived process that reads only the daemon's tick file, the mode file and when the Mac last woke, and prints the menu when it changes, so the menu follows the daemon within a second and never scans provider transcripts. It also checks, once a second, whether the installed copy still matches the `vigil` it was installed from. `vigil setup` and `vigil reload` restart it.
 
 The menu runs only while Vigil does. `vigil stop`, or **Quit Vigil** in the menu, quits SwiftBar too, since SwiftBar puts up its own icon once no plugin is showing. `vigil start` opens SwiftBar again, and both come back at login. Any other SwiftBar plugin goes with it.
 
@@ -230,14 +244,16 @@ The icon is an eye: Vigil keeps watch while the Mac stays awake.
 | battery / thermometer | A safety guard is letting the Mac sleep |
 | warning triangle | Vigil is not running though it was not stopped; **Find out why…** runs `vigil doctor` |
 | `Always` / `Never` beside the icon | A manual mode is set (`Never` shows a struck-through eye) |
+| `Update` beside the icon | `brew upgrade` replaced the command; **Finish the update…** runs the new `vigil setup` |
+| `Removed` beside the icon | The command was uninstalled before `vigil uninstall`; **Uninstall…** removes what it installed |
 
 ## Command Surface
 
 | Command | Use |
 | --- | --- |
-| `vigil setup` | Install the user LaunchAgent, root helper, log rotation, install snapshot, and PATH link. |
+| `vigil setup` | Install the copy that runs, the user LaunchAgent, the root helper and log rotation. Run it after `brew install` and after every `brew upgrade`. |
 | `vigil start` / `vigil stop` | Bootstrap or boot out the LaunchAgent, and open or quit SwiftBar with it. |
-| `vigil reload` | Rebuild, re-sync install binaries, heal the PATH link, and restart launchd. |
+| `vigil reload` | Copy the daemon and lock helper again and restart launchd, without a password. It leaves the root helper as it is. |
 | `vigil status` | Say whether the Mac is staying awake, why, and who is working. `--verbose` adds the evidence; `--json` is schema version 3. |
 | `vigil refresh` | Request and acknowledge one daemon evaluation; consume release grace when automatic demand is zero. |
 | `vigil doctor` | Diagnose installation readiness. |
@@ -256,7 +272,7 @@ The icon is an eye: Vigil keeps watch while the Mac stays awake.
 daemon. It reports the matching post-action evaluation and hold reason. Real work
 or uncertain demand can keep the hold engaged. Timeout means the outcome is
 unknown. Old tick files expose legacy policy with unknown session counts and
-cannot acknowledge refresh; run `vigil reload` after updating the source.
+cannot acknowledge refresh; run `vigil setup` after an upgrade.
 
 Immediately after `start`, `reload`, or login, `vigil status` may briefly report `daemon: starting` while launchd has started the daemon but the first tick has not completed.
 
@@ -282,7 +298,6 @@ Common knobs:
 | `VIGIL_LOCK_COMBO` | `ctrl+alt+shift+cmd+l` | Default local lock unlock chord. |
 | `VIGIL_LOCK_MAX_SECS` | `28800` | Default local lock watchdog timeout. |
 | `VIGIL_INSTALL_DIR` | `~/Library/Application Support/vigil` | Install snapshot, helper queue, and runtime tree. |
-| `VIGIL_BIN_LINK_DIR` | `~/.local/bin` | Directory where `setup` links the dev build onto `PATH`. |
 
 Provider homes honor the native provider variables (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`) and Vigil-specific overrides (`VIGIL_CLAUDE_HOME`, `VIGIL_CODEX_HOME`, `VIGIL_COPILOT_HOME`).
 
@@ -305,7 +320,7 @@ vigil lock doctor --prompt
 
 The unlock chord is ordered: `ctrl+l+alt` is not the same as `ctrl+alt+l`. It must contain at least three keys and may mix modifiers and regular keys. The overlay shows a generic "Press your unlock chord to continue" hint and never displays the literal combo.
 
-Required macOS grants: **Input Monitoring** and **Accessibility**. Run `vigil lock doctor` before arming.
+`vigil lock` needs **Accessibility**, and macOS gives it to the app that starts it, not to Vigil: switch on your terminal, or SwiftBar, in System Settings → Privacy & Security. On the Mac this was measured on (macOS 27.2), nothing holds an **Input Monitoring** grant and `vigil lock doctor` passes; grant that too if it reports `listen_event_access: false`. Run `vigil lock doctor` before arming.
 
 Recovery command:
 
@@ -372,6 +387,15 @@ If you depend on overnight closed-lid runs, use clamshell mode. See [`docs/apple
 Vigil is done growing sideways. Linux, Windows and a native tray app were dropped on 2026-09-20; releases, dropped with them, came back on 2026-12-24 as a Homebrew formula. Session activity now has explicit coverage limits, and new agent surfaces remain subject to local verification. See [`ROADMAP.md`](./ROADMAP.md).
 
 ## Development
+
+A `vigil` run from a checkout builds the workspace first, then installs that build in place of the release. The first build is by hand:
+
+```bash
+cargo build --release
+./target/release/vigil reload     # `setup` when the root helper changed
+./target/release/vigil doctor
+vigil setup                       # back to the Homebrew release
+```
 
 Default verification for real changes:
 

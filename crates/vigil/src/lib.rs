@@ -15,6 +15,7 @@ pub mod helper;
 pub mod ipc;
 pub mod log;
 pub mod mode;
+pub mod origin;
 pub mod power;
 pub mod power_guard;
 pub mod procscan;

@@ -3,8 +3,9 @@
 //! One frame is the whole menu: the menu-bar title (an eye, open while Vigil
 //! keeps the Mac awake), then what is happening and why, who is working, the
 //! power source, the three modes and the actions. It reads only the daemon
-//! tick, the mode file and when the Mac last woke: no process scan, no
-//! `launchctl`, no helper round-trip.
+//! tick, the mode file, when the Mac last woke, and whether the installed copy
+//! still matches the `vigil` it came from ([`vigil::origin`]): no process scan,
+//! no `launchctl`, no helper round-trip.
 //!
 //! `--stream` runs as a SwiftBar streamable plugin: it prints a frame after a
 //! `~~~` line whenever the menu changes, so the menu follows the daemon within
@@ -30,6 +31,7 @@ use chrono::TimeZone;
 use vigil::activity::{AgentRow, State as Work};
 use vigil::daemon::tick::{self, TickSnapshot};
 use vigil::mode::{self, Mode};
+use vigil::origin::{self, Origin};
 
 use super::{load_config_or_exit, now_unix};
 
@@ -407,8 +409,48 @@ pub(super) fn power(
     })
 }
 
+/// What the installed copy needs from its user: the word for the menu bar, the
+/// symbol and its tint, what happened, and the one thing to do about it with
+/// the `vigil` that does it and its argument.
+struct Notice<'a> {
+    word: &'static str,
+    symbol: &'static str,
+    tint: &'static str,
+    lines: [&'static str; 2],
+    action: (&'static str, &'a str, &'static str),
+}
+
+/// The notice for `origin`, if it calls for one. An upgrade is finished by the
+/// new `vigil`; one that is gone leaves only the installed copy (`exe`) to
+/// remove what it installed.
+fn notice<'a>(origin: &'a Origin, exe: &'a str) -> Option<Notice<'a>> {
+    match origin {
+        Origin::Changed(vigil) => Some(Notice {
+            word: "Update",
+            symbol: "arrow.down.circle.fill",
+            tint: INK,
+            lines: [
+                "An update is ready",
+                "This Mac still runs the copy installed before",
+            ],
+            action: ("Finish the update…", vigil.to_str()?, "setup"),
+        }),
+        Origin::Gone(_) => Some(Notice {
+            word: "Removed",
+            symbol: "exclamationmark.triangle.fill",
+            tint: ORANGE,
+            lines: [
+                "The vigil command was removed",
+                "What it installed is still running",
+            ],
+            action: ("Uninstall…", exe, "uninstall"),
+        }),
+        Origin::Current(_) | Origin::Unknown => None,
+    }
+}
+
 /// Render one frame. `blink` draws the closed half of a blink in the title.
-fn render<Tz: TimeZone>(v: &View<Tz>, blink: bool) -> String
+fn render<Tz: TimeZone>(v: &View<Tz>, origin: &Origin, blink: bool) -> String
 where
     Tz::Offset: std::fmt::Display,
 {
@@ -418,14 +460,21 @@ where
     let exe = v.exe;
     let mut o = String::new();
 
-    // Title: the eye, the number of agents it watches, and the word for a
-    // manual mode so a forgotten override stays visible.
-    let word = match (v.requested, live.map(working)) {
+    // Title: the eye, the number of agents it watches, the word for a manual
+    // mode so a forgotten override stays visible, and the word for a notice.
+    let mut word = match (v.requested, live.map(working)) {
         (Mode::On, _) => "Always".to_string(),
         (Mode::Off, _) => "Never".to_string(),
         (Mode::Auto, Some(n)) if state == State::Holding && n > 0 => n.to_string(),
         (Mode::Auto, _) => String::new(),
     };
+    let notice = notice(origin, exe);
+    if let Some(notice) = &notice {
+        if !word.is_empty() {
+            word.push_str(" · ");
+        }
+        word.push_str(notice.word);
+    }
     let _ = writeln!(o, "{word} | sfimage={}", face.symbol(blink));
     o.push_str("---\n");
 
@@ -443,6 +492,21 @@ where
         let _ = writeln!(
             o,
             "Find out why… | bash=\"{exe}\" param0=doctor terminal=true"
+        );
+    }
+    if let Some(notice) = &notice {
+        let [what, why] = notice.lines;
+        let (label, vigil, argument) = notice.action;
+        o.push_str("---\n");
+        let _ = writeln!(
+            o,
+            ":{}: {what} | sfcolor={} color={INK}",
+            notice.symbol, notice.tint
+        );
+        let _ = writeln!(o, "{why} | size=12 color={QUIET}");
+        let _ = writeln!(
+            o,
+            "{label} | bash=\"{vigil}\" param0={argument} terminal=true"
         );
     }
 
@@ -553,7 +617,7 @@ pub fn run(stream: bool) -> ! {
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "vigil".to_string());
-    let frame = |blink: bool| {
+    let frame = |origin: &Origin, blink: bool| {
         let tick = tick::read(std::path::Path::new(&cfg.daemon_tick_file));
         let requested = mode::read(std::path::Path::new(&cfg.mode_file));
         let now = now_unix();
@@ -568,22 +632,24 @@ pub fn run(stream: bool) -> ! {
         };
         let state = State::of(view.tick, now, view.woke_at);
         let open = Face::of(state, view.tick, requested) == Face::Open;
-        (render(&view, blink), open)
+        (render(&view, origin, blink), open)
     };
     if !stream {
         // Plain print: SwiftBar parses this, so no ANSI.
-        print!("{}", frame(false).0);
+        print!("{}", frame(&origin::of(&cfg), false).0);
         std::process::exit(0);
     }
     let mut shown = String::new();
     let mut blink_at = Instant::now() + BLINK_EVERY;
+    let mut installed = origin::Watch::default();
     loop {
-        let (menu, open) = frame(false);
+        let origin = installed.origin(&cfg);
+        let (menu, open) = frame(&origin, false);
         if menu != shown {
             emit(&menu);
             shown = menu;
         } else if open && Instant::now() >= blink_at {
-            emit(&frame(true).0);
+            emit(&frame(&origin, true).0);
             std::thread::sleep(BLINK);
             emit(&shown);
             blink_at = Instant::now() + BLINK_EVERY;
@@ -635,6 +701,14 @@ mod tests {
         }
     }
     fn menu_at(tick: Option<&TickSnapshot>, requested: Mode, blink: bool) -> String {
+        menu_from(tick, requested, &Origin::Unknown, blink)
+    }
+    fn menu_from(
+        tick: Option<&TickSnapshot>,
+        requested: Mode,
+        origin: &Origin,
+        blink: bool,
+    ) -> String {
         let view = View {
             tick,
             requested,
@@ -644,7 +718,7 @@ mod tests {
             exe: "/a b/vigil",
             zone: &chrono::Utc,
         };
-        render(&view, blink)
+        render(&view, origin, blink)
     }
     fn menu(tick: Option<&TickSnapshot>, requested: Mode) -> String {
         menu_at(tick, requested, false)
@@ -976,6 +1050,66 @@ mod tests {
             top(&menu(Some(&quiet), Mode::Off)),
             ["Not keeping your Mac awake", "You chose Never"]
         );
+    }
+
+    #[test]
+    fn an_install_that_needs_its_user_says_so_in_the_bar_and_offers_the_way() {
+        let t = tick();
+        let brewed = std::path::PathBuf::from("/opt/home brew/bin/vigil");
+        let current = menu_from(
+            Some(&t),
+            Mode::Auto,
+            &Origin::Current(brewed.clone()),
+            false,
+        );
+        assert_eq!(current, menu(Some(&t), Mode::Auto), "nothing to say");
+
+        // After `brew upgrade`: the new `vigil` finishes the job.
+        let update = menu_from(
+            Some(&t),
+            Mode::Auto,
+            &Origin::Changed(brewed.clone()),
+            false,
+        );
+        assert_eq!(title(&update), "2 · Update | sfimage=eye.fill");
+        assert_eq!(top(&update), ["Staying awake", "2 agents are working"]);
+        let section: Vec<_> = update.split("---\n").nth(2).unwrap().lines().collect();
+        assert_eq!(
+            section,
+            [
+                ":arrow.down.circle.fill: An update is ready | sfcolor=#1D1D1F,#F5F5F7 color=#1D1D1F,#F5F5F7",
+                "This Mac still runs the copy installed before | size=12 color=#6E6E73,#98989D",
+                "Finish the update… | bash=\"/opt/home brew/bin/vigil\" param0=setup terminal=true",
+            ]
+        );
+
+        // After `brew uninstall` alone: only the installed copy can remove it.
+        let removed = menu_from(None, Mode::Off, &Origin::Gone(brewed), false);
+        assert_eq!(
+            title(&removed),
+            "Never · Removed | sfimage=exclamationmark.triangle.fill"
+        );
+        let section: Vec<_> = removed.split("---\n").nth(2).unwrap().lines().collect();
+        assert_eq!(
+            section,
+            [
+                ":exclamationmark.triangle.fill: The vigil command was removed | sfcolor=#C25A00,#FF9F0A color=#1D1D1F,#F5F5F7",
+                "What it installed is still running | size=12 color=#6E6E73,#98989D",
+                "Uninstall… | bash=\"/a b/vigil\" param0=uninstall terminal=true",
+            ]
+        );
+
+        // With nothing else to say, the word stands alone.
+        let idle = TickSnapshot {
+            refcount_active: 0,
+            working: Some(0),
+            desired_hold: false,
+            engaged: false,
+            ..tick()
+        };
+        let brewed = Origin::Changed("/opt/homebrew/bin/vigil".into());
+        let quiet = menu_from(Some(&idle), Mode::Auto, &brewed, false);
+        assert_eq!(title(&quiet), "Update | sfimage=moon.zzz");
     }
 
     #[test]

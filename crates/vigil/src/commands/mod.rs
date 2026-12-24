@@ -173,112 +173,21 @@ fn now_unix() -> i64 {
     chrono::Local::now().timestamp()
 }
 
-// ── PATH symlink for the `vigil` CLI ──────────────────────────────────────────
+// ── where the binaries come from ──────────────────────────────────────────────
 //
-// `setup`/`reload` rebuild `vigil` from the repo, so the `vigil` on the user's
-// PATH must be able to find the repo. It therefore points at the DEV build
-// (`<repo>/target/release/vigil`, inside the checkout) — exactly where the old
-// bash symlink pointed — NOT at the installed snapshot in `{install_dir}/bin`
-// (which has no repo above it and could never run `reload`). The installed copy
-// exists only for the LaunchAgent daemon (a TCC-stable path). `setup`/`reload`
-// (re)create this PATH symlink; `uninstall` leaves it, because its target (your
-// repo checkout) survives an uninstall and you may want to reinstall.
+// `setup` and `reload` install the three binaries that sit beside the running
+// `vigil`: `libexec/bin` in a Homebrew keg, `target/release` in a checkout. A
+// `vigil` in a checkout builds them first, so that it installs the source as it
+// is now; any other `vigil` is installed as it is, and never calls cargo.
 //
-// A real (non-symlink) file at the link path is NEVER clobbered.
+// Nothing puts `vigil` on `PATH`: Homebrew does that for a release, and a dev
+// build is run by its path.
 
-/// The directory the `vigil` CLI is symlinked into so it lands on `PATH`.
-/// Override with `VIGIL_BIN_LINK_DIR`; default `~/.local/bin`.
-fn bin_link_dir() -> String {
-    match std::env::var("VIGIL_BIN_LINK_DIR") {
-        Ok(d) if !d.is_empty() => d,
-        _ => {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-            format!("{home}/.local/bin")
-        }
-    }
-}
-
-/// The PATH symlink for the `vigil` CLI: `{bin_link_dir}/vigil`.
-fn bin_link_path() -> String {
-    format!("{}/vigil", bin_link_dir())
-}
-
-/// True if `dir` is a component of the current `PATH`.
-fn dir_on_path(dir: &str) -> bool {
-    std::env::var("PATH")
-        .unwrap_or_default()
-        .split(':')
-        .any(|p| p == dir)
-}
-
-/// (Re)create the managed symlink `link` → `target` under `dir`. A stale symlink
-/// is refreshed; an existing NON-symlink file is left untouched (so we never
-/// clobber an unrelated binary). Returns `(linked, note)` — `linked` is true iff
-/// the symlink now points at `target`.
-fn refresh_managed_symlink(dir: &str, link: &str, target: &str) -> (bool, String) {
-    if let Err(e) = std::fs::create_dir_all(dir) {
-        return (false, format!("skipped (could not create {dir}: {e})"));
-    }
-    match std::fs::symlink_metadata(link) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            let _ = std::fs::remove_file(link);
-        }
-        Ok(_) => {
-            return (
-                false,
-                format!("{link} already exists and is not a symlink — left as-is"),
-            );
-        }
-        Err(_) => {} // absent
-    }
-    match std::os::unix::fs::symlink(target, link) {
-        Ok(()) => (true, format!("{link} -> {target}")),
-        Err(e) => (false, format!("skipped ({e})")),
-    }
-}
-
-/// Remove the managed symlink at `link`; a non-symlink file there is not ours
-/// and stays. True iff a symlink was removed.
-fn remove_managed_symlink(link: &str) -> bool {
-    std::fs::symlink_metadata(link).is_ok_and(|meta| meta.file_type().is_symlink())
-        && std::fs::remove_file(link).is_ok()
-}
-
-/// Symlink the freshly-built dev `vigil` (`target`) onto `PATH` (best-effort; a
-/// failure here never fails the install). Prints a hint if `bin_link_dir` is not
-/// on `PATH`.
-fn link_vigil_onto_path(target: &str, ui: tui::Tui) {
-    let dir = bin_link_dir();
-    let (linked, note) = refresh_managed_symlink(&dir, &bin_link_path(), target);
-    ui.detail(
-        &format!("PATH symlink: {note}"),
-        &format!("     PATH symlink: {note}"),
-    );
-    if linked && !dir_on_path(&dir) {
-        let hint = format!(
-            "{dir} is not on your PATH — add it: echo 'export PATH=\"{dir}:$PATH\"' >> ~/.zshrc"
-        );
-        ui.detail(&format!("note: {hint}"), &format!("     note: {hint}"));
-    }
-}
-
-// ── cmd_sync_install — the TCC copy-out (§4.7, bash cmd_sync_install) ──────────
-
-/// Resolve the source repo root: `$VIGIL_REPO_ROOT` (tests / explicit), else
-/// derive it from the executable. The dev build lives at
-/// `<repo>/target/{debug,release}/vigil`; we **canonicalize** the exe first (so a
-/// PATH symlink like `~/.local/bin/vigil` is followed to the real build path —
-/// `current_exe()` does NOT resolve symlinks on macOS) and walk up to the first
-/// ancestor that looks like the vigil workspace root (`Cargo.toml` +
-/// `native/vigil-lock-helper/`). Returns `None` from an installed copy with no
-/// repo above it — callers then require `$VIGIL_REPO_ROOT`.
+/// The checkout the running `vigil` was built in, if any: the first directory
+/// above it that is the workspace root (`Cargo.toml` and
+/// `native/vigil-lock-helper/`). The executable is canonicalized first, because
+/// `current_exe()` does not resolve symlinks on macOS.
 fn resolve_repo_root() -> Option<std::path::PathBuf> {
-    if let Some(p) = std::env::var_os("VIGIL_REPO_ROOT") {
-        let p = std::path::PathBuf::from(p);
-        if !p.as_os_str().is_empty() {
-            return Some(p);
-        }
-    }
     let exe = std::env::current_exe().ok()?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     exe.ancestors()
@@ -287,35 +196,23 @@ fn resolve_repo_root() -> Option<std::path::PathBuf> {
         .map(|a| a.to_path_buf())
 }
 
-/// Release-build both binaries of the vigil crate, `vigil` and the privileged
-/// `vigil-root-helper`, in one build of the workspace. Returns the repo root
-/// and cargo's target directory. `quiet` hides cargo's own progress.
+/// Release-build the workspace: `vigil`, the privileged `vigil-root-helper` and
+/// `vigil-lock-helper`, in one build. Returns cargo's target directory.
 ///
-/// Building the helper with `vigil` is what makes a RE-`setup` deploy the
-/// CURRENT helper: `cmd_install_root_helper` reuses
-/// `{install}/bin/vigil-root-helper` when it exists, so without this it would
-/// re-install a stale staged copy and any helper fix would silently fail to ship.
-fn build_vigil(quiet: bool) -> Result<(std::path::PathBuf, String), String> {
-    let repo_root =
-        resolve_repo_root().ok_or_else(|| "could not resolve repo root for sync".to_string())?;
+/// Building the helpers with `vigil` is what makes a re-`setup` deploy the
+/// current ones: all three are installed from the same directory.
+fn build_vigil(repo_root: &std::path::Path) -> Result<String, String> {
     let manifest = repo_root.join("Cargo.toml");
-    let mut cargo = std::process::Command::new("cargo");
-    cargo
+    let status = std::process::Command::new("cargo")
         .args(["build", "--release", "--manifest-path"])
         .arg(&manifest)
-        .args(["--bin", "vigil", "--bin", "vigil-root-helper"]);
-    if quiet {
-        cargo.arg("--quiet");
-    }
-    let status = cargo
         .status()
         .map_err(|e| format!("could not run cargo build: {e}"))?;
     if !status.success() {
         return Err("failed to build vigil (see above)".to_string());
     }
-    let target_dir = cargo_target_dir(&manifest)
-        .unwrap_or_else(|| repo_root.join("target").to_string_lossy().into_owned());
-    Ok((repo_root, target_dir))
+    Ok(cargo_target_dir(&manifest)
+        .unwrap_or_else(|| repo_root.join("target").to_string_lossy().into_owned()))
 }
 
 /// Set on the process [`continue_as_built`] starts, so that it builds once.
@@ -326,18 +223,21 @@ fn is_built() -> bool {
     std::env::var_os(BUILT_ENV).is_some()
 }
 
-/// Build, then carry on as the `vigil` just built, with the same arguments.
-/// `setup` and `reload` are run from a build older than the source they
-/// install, and that old code went on to render the plist and write the
+/// In a checkout: build, then carry on as the `vigil` just built, with the same
+/// arguments. `setup` and `reload` are run from a build older than the source
+/// they install, and that old code went on to render the plist and write the
 /// menu-bar shim, so a change to either took a second run to arrive (the
 /// `ProcessType` change did, 2026-12-23). Cargo's progress shows, since nothing
-/// else has been printed yet.
+/// else has been printed yet. Anywhere else there is nothing to build.
 fn continue_as_built() {
     use std::os::unix::process::CommandExt;
     if is_built() {
         return;
     }
-    let (_, target_dir) = build_vigil(false).unwrap_or_else(|e| die(&e));
+    let Some(repo_root) = resolve_repo_root() else {
+        return;
+    };
+    let target_dir = build_vigil(&repo_root).unwrap_or_else(|e| die(&e));
     let vigil = format!("{target_dir}/release/vigil");
     let error = std::process::Command::new(&vigil)
         .args(std::env::args_os().skip(1))
@@ -346,21 +246,44 @@ fn continue_as_built() {
     die(&format!("could not run {vigil}: {error}"));
 }
 
-/// `cargo build --release` the two shipped binaries (`vigil`, `vigil-lock-helper`)
-/// and copy them into `{install}/bin` BEFORE the plist points at them — the TCC
-/// copy-out-of-Documents (§4.7, bash `cmd_sync_install`). Source lives under the
-/// repo (possibly `~/Documents`); dest is `~/Library/Application Support/vigil`,
-/// OUTSIDE Documents, so launchd execs it without TCC consent.
+/// What `doctor` and `status` say about an installed copy that needs its user,
+/// in the menu's words, and what to do about it. `None` when it does not.
+fn install_notice(origin: &vigil::origin::Origin, cfg: &VigilConfig) -> Option<String> {
+    use vigil::origin::Origin;
+    match origin {
+        Origin::Changed(_) => Some("an update is ready (run vigil setup)".into()),
+        Origin::Gone(_) => Some(format!(
+            "the vigil command was removed; to remove what it installed: '{}/bin/vigil' uninstall",
+            cfg.install_dir
+        )),
+        Origin::Current(_) | Origin::Unknown => None,
+    }
+}
+
+/// The running `vigil`, by the path it was started with.
+fn running_vigil() -> Result<std::path::PathBuf, String> {
+    std::env::current_exe()
+        .and_then(std::path::absolute)
+        .map_err(|e| format!("could not find the running vigil: {e}"))
+}
+
+/// Copy the three binaries beside the running `vigil` into `{install}/bin`,
+/// BEFORE the plist points at them (§4.7), and record where they came from.
 ///
-/// The Rust port copies the single `vigil` binary (which IS the daemon via the
-/// hidden `vigil daemon` subcommand) + `vigil-lock-helper`; there is no
-/// `bin/vigil-daemon` or `lib/*.sh` to copy.
+/// The copy is what launchd runs. It is outside `~/Documents`, where launchd may
+/// not execute, and it stays as it is when the checkout is rebuilt or Homebrew
+/// replaces the keg: an install changes only when `setup` or `reload` runs.
 ///
-/// Non-privileged (no sudo) — but it builds + writes the install dir, so it runs
-/// only AFTER the admin guard in setup/reload. On success returns the path to the
-/// freshly-built dev `vigil` binary (for the PATH symlink); `Err(message)` on
-/// failure.
-fn cmd_sync_install(cfg: &VigilConfig, ui: tui::Tui) -> Result<String, String> {
+/// Non-privileged (no sudo), but it writes the install dir, so it runs only
+/// AFTER the admin guard in setup/reload.
+fn cmd_sync_install(cfg: &VigilConfig, ui: tui::Tui) -> Result<(), String> {
+    sync_install(cfg, &running_vigil()?, ui)
+}
+
+/// [`cmd_sync_install`] from the binaries beside `vigil`.
+fn sync_install(cfg: &VigilConfig, vigil: &std::path::Path, ui: tui::Tui) -> Result<(), String> {
+    let from = vigil::origin::beside(vigil)
+        .ok_or_else(|| format!("could not find the directory of {}", vigil.display()))?;
     let install_bin = format!("{}/bin", cfg.install_dir);
     let install_lib = format!("{}/lib", cfg.install_dir);
     std::fs::create_dir_all(&install_bin)
@@ -369,55 +292,32 @@ fn cmd_sync_install(cfg: &VigilConfig, ui: tui::Tui) -> Result<String, String> {
     // the Rust port writes no files into it.
     let _ = std::fs::create_dir_all(&install_lib);
 
-    let (repo_root, target_dir) = build_vigil(true)?;
-
-    // Install the `vigil` binary.
-    let vigil_src = format!("{target_dir}/release/vigil");
-    let vigil_dst = format!("{install_bin}/vigil");
-    install_binary(&vigil_src, &vigil_dst, 0o755)
-        .map_err(|e| format!("failed to install vigil: {e}"))?;
-    ui.detail(
-        &format!("daemon: installed to {vigil_dst}"),
-        &format!("  daemon: installed to {vigil_dst}"),
-    );
-
-    // Stage the freshly-built privileged helper alongside `vigil` so a re-`setup`
-    // always ships the current binary (cmd_install_root_helper sudo-installs this
-    // staged copy into the root tree). Atomic temp+rename, so it cleanly replaces
-    // an older staged helper.
-    let helper_src = format!("{target_dir}/release/vigil-root-helper");
-    let helper_dst = format!("{install_bin}/vigil-root-helper");
-    install_binary(&helper_src, &helper_dst, 0o755)
-        .map_err(|e| format!("failed to install vigil-root-helper: {e}"))?;
-    ui.detail(
-        &format!("root helper: staged to {helper_dst}"),
-        &format!("  root helper: staged to {helper_dst}"),
-    );
-
-    // Build + install the lock helper.
-    let helper_manifest = repo_root.join("native/vigil-lock-helper/Cargo.toml");
-    let status = std::process::Command::new("cargo")
-        .arg("build")
-        .arg("--quiet")
-        .arg("--release")
-        .arg("--manifest-path")
-        .arg(&helper_manifest)
-        .status()
-        .map_err(|e| format!("could not run cargo build (lock helper): {e}"))?;
-    if !status.success() {
-        return Err("failed to build vigil-lock-helper (see above)".to_string());
+    // The root helper is only staged here: `cmd_install_root_helper`
+    // sudo-installs the staged copy into the root tree.
+    for (name, what, done) in [
+        ("vigil", "daemon", "installed to"),
+        ("vigil-root-helper", "root helper", "staged to"),
+        ("vigil-lock-helper", "lock helper", "installed to"),
+    ] {
+        let src = from.join(name);
+        let dst = format!("{install_bin}/{name}");
+        install_binary(&src, &dst, 0o755).map_err(|e| format!("failed to install {name}: {e}"))?;
+        ui.detail(
+            &format!("{what}: {done} {dst}"),
+            &format!("  {what}: {done} {dst}"),
+        );
     }
-    let helper_target = cargo_target_dir(&helper_manifest).unwrap_or_else(|| target_dir.clone());
-    let helper_src = format!("{helper_target}/release/vigil-lock-helper");
-    let helper_dst = format!("{install_bin}/vigil-lock-helper");
-    install_binary(&helper_src, &helper_dst, 0o755)
-        .map_err(|e| format!("failed to install vigil-lock-helper: {e}"))?;
-    ui.detail(
-        &format!("lock helper: installed to {helper_dst}"),
-        &format!("  lock helper: installed to {helper_dst}"),
-    );
 
-    Ok(vigil_src)
+    // The installed copy run by hand repairs itself: where it came from stands.
+    if std::fs::canonicalize(&install_bin).ok().as_ref() != Some(&from) {
+        vigil::origin::record(cfg, vigil)
+            .map_err(|e| format!("could not record where vigil was installed from: {e}"))?;
+    }
+    ui.detail(
+        &format!("installed from: {}", from.display()),
+        &format!("  installed from: {}", from.display()),
+    );
+    Ok(())
 }
 
 /// Resolve a manifest's cargo `target_directory` via `cargo metadata` (bash
@@ -447,12 +347,12 @@ fn cargo_target_dir(manifest: &std::path::Path) -> Option<String> {
 
 /// Copy `src` → `dst` with `mode` (atomic-ish: write to a temp then rename), like
 /// `install -m`.
-fn install_binary(src: &str, dst: &str, mode: u32) -> std::io::Result<()> {
+fn install_binary(src: &std::path::Path, dst: &str, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    if !std::path::Path::new(src).is_file() {
+    if !src.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            format!("built binary not found at {src}"),
+            format!("{} is missing", src.display()),
         ));
     }
     let tmp = format!("{dst}.tmp.{}", std::process::id());
@@ -551,64 +451,51 @@ mod tests {
         assert_eq!(LEGACY_SUDOERS_FILE, "/etc/sudoers.d/vigil");
     }
 
+    /// A package as Homebrew lays it out: the binaries in one directory, and
+    /// `vigil` reached through a link elsewhere. No cargo, no checkout.
     #[test]
-    fn managed_symlink_creates_and_refreshes() {
+    fn sync_installs_the_binaries_beside_vigil_and_records_it() {
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("bin");
-        let link = bin.join("vigil");
-        let target = dir.path().join("repo/target/release/vigil");
-        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        std::fs::write(&target, b"#!/bin/true\n").unwrap();
-        let (dir_s, link_s, target_s) = (
-            bin.to_str().unwrap(),
-            link.to_str().unwrap(),
-            target.to_str().unwrap(),
+        let path = |name: &str| dir.path().join(name);
+        let mut cfg = vigil::config::load(path("absent").to_str().unwrap(), None).unwrap();
+        cfg.install_dir = path("install").to_str().unwrap().to_string();
+        cfg.root_helper = path("root/vigil-root-helper").to_str().unwrap().to_string();
+        let package = path("keg/libexec/bin");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::create_dir_all(path("prefix/bin")).unwrap();
+        let names = ["vigil", "vigil-root-helper", "vigil-lock-helper"];
+        for name in names {
+            std::fs::write(package.join(name), name).unwrap();
+        }
+        let vigil = path("prefix/bin/vigil");
+        std::os::unix::fs::symlink(package.join("vigil"), &vigil).unwrap();
+        let ui = tui::Tui::new(false);
+
+        sync_install(&cfg, &vigil, ui).unwrap();
+        for name in names {
+            let installed = path("install/bin").join(name);
+            assert_eq!(std::fs::read_to_string(&installed).unwrap(), name);
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&installed).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755, "{name}");
+        }
+        assert_eq!(vigil::origin::recorded(&cfg), Some(vigil.clone()));
+        // The root helper is staged, not installed: that takes `setup`.
+        assert_eq!(
+            vigil::origin::of(&cfg),
+            vigil::origin::Origin::Changed(vigil.clone())
         );
 
-        // Create.
-        let (linked, _) = refresh_managed_symlink(dir_s, link_s, target_s);
-        assert!(linked);
-        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        // The installed copy, run by hand, keeps the record of its package.
+        sync_install(&cfg, &path("install/bin/vigil"), ui).unwrap();
+        assert_eq!(vigil::origin::recorded(&cfg), Some(vigil.clone()));
 
-        // A stale symlink (e.g. pointing at an old build) is refreshed in place.
-        let stale = dir.path().join("old/vigil");
-        let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(&stale, &link).unwrap();
-        let (relinked, _) = refresh_managed_symlink(dir_s, link_s, target_s);
-        assert!(relinked);
-        assert_eq!(std::fs::read_link(&link).unwrap(), target);
-    }
-
-    #[test]
-    fn uninstall_removes_the_managed_symlink_but_never_a_real_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let link = dir.path().join("vigil");
-        std::os::unix::fs::symlink("/x/target/release/vigil", &link).unwrap();
-        assert!(remove_managed_symlink(link.to_str().unwrap()));
-        assert!(std::fs::symlink_metadata(&link).is_err(), "link removed");
+        // A package without one of its helpers installs nothing more.
+        std::fs::remove_file(package.join("vigil-lock-helper")).unwrap();
+        let error = sync_install(&cfg, &vigil, ui).unwrap_err();
         assert!(
-            !remove_managed_symlink(link.to_str().unwrap()),
-            "already gone"
+            error.contains("vigil-lock-helper") && error.contains("is missing"),
+            "{error}"
         );
-
-        std::fs::write(&link, b"a real user binary").unwrap();
-        assert!(!remove_managed_symlink(link.to_str().unwrap()));
-        assert_eq!(std::fs::read(&link).unwrap(), b"a real user binary");
-    }
-
-    #[test]
-    fn managed_symlink_never_clobbers_a_real_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let link = bin.join("vigil");
-        std::fs::write(&link, b"a real user binary").unwrap();
-
-        let (linked, note) =
-            refresh_managed_symlink(bin.to_str().unwrap(), link.to_str().unwrap(), "/x/vigil");
-        assert!(!linked, "must not replace a non-symlink file");
-        assert!(note.contains("not a symlink"));
-        // The real file is intact.
-        assert_eq!(std::fs::read(&link).unwrap(), b"a real user binary");
     }
 }

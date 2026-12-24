@@ -154,9 +154,8 @@ evaluation. New observed work can establish a new grace cycle.
   `EnvironmentVariables` dict.
 
 The labels `com.thangaram.vigil` and `com.thangaram.vigil.helper` are hardcoded
-and never overridable. The live plist renderer in `service/mod.rs` is
-authoritative; the stale template `etc/com.thangaram.vigil.plist.in` still shows
-the old single-element `@VIGIL_DAEMON_PATH@` argv and is not the source of truth.
+and never overridable. The plist renderer in `service/mod.rs` is the only
+source of the plists; there are no template files.
 
 ## The root helper: long-lived `--serve` with an IPC queue
 
@@ -418,9 +417,8 @@ way to sleep-enabled on the next quiet window — do one of:
   other sleep-prevention tool, or intentionally reset `SleepDisabled` as an admin
   outside Vigil. The next vigil engage will then capture `0`, and the next release
   will go back to `0`.
-- `vigil uninstall && ./target/release/vigil setup` — uninstall restores
-  baseline and removes everything, the PATH symlink included; setup starts
-  fresh.
+- `vigil uninstall`, then `vigil setup` — uninstall restores baseline and
+  removes everything; setup starts fresh.
 
 If another tool (Amphetamine, an open `caffeinate` shell, etc.) is the *reason*
 `SleepDisabled=1` keeps coming back, Vigil cannot fix that — the other tool will
@@ -487,34 +485,57 @@ The root helper's tree lives separately under `VIGIL_ROOT =
 (`helper/requests/<uid>`, `helper/responses/<uid>`), `helper/state`, and
 `helper/logs/helper.log`.
 
-## Why the daemon binary is COPIED out of the source repo
+## Why what runs is a copy
 
-macOS TCC (Transparency, Consent, Control) ties a granted automation / full-disk
-authorization to a specific binary path + signature, and denies user-domain
-launchd the permission to execute binaries under `~/Documents/`. If the
-LaunchAgent pointed at the build inside `~/Documents/projects/.../vigil`,
-launchd would refuse to spawn it (and rebuilding in place would invalidate any
-grant), breaking power assertions. Granting Terminal full disk access does not
-carry over to launchd.
+`brew install` puts a `vigil` command on `PATH`. launchd, the menu bar and
+`vigil lock` never run it. `vigil setup` copies the three binaries that sit
+beside the `vigil` you ran (`libexec/bin` in the Homebrew keg, `target/release`
+in a checkout) into `install_dir` (default `~/Library/Application
+Support/vigil/`), installs the root helper from there into the root tree, and
+points the LaunchAgent at `<install_dir>/bin/vigil daemon`. Three reasons:
 
-The fix is the standard macOS LaunchAgent pattern: install the binary out of the
-protected directory. `vigil setup` (and `vigil reload`) build the workspace and
-copy the `vigil` and `vigil-lock-helper` binaries into `install_dir`
-(default `~/Library/Application Support/vigil/`), and the rendered LaunchAgent
-plist points its `ProgramArguments` at the installed snapshot
-`<install_dir>/bin/vigil daemon` — not at `~/Documents` and not at the PATH
-symlink. (`setup` also symlinks the freshly-built dev binary onto PATH at
-`~/.local/bin/vigil` for the user's own invocations and for `reload` to find the
-repo above it.) There is now exactly one shipped `vigil` binary — the daemon is a
-hidden subcommand of it — plus the separate root `vigil-root-helper`; the old
-`bin/vigil-daemon` and `lib/*.sh` no longer exist.
+- **An install changes only when you say so.** `brew upgrade` replaces the keg
+  under a running daemon. Run from the keg, the daemon would pick up the new
+  version at its next restart, by itself, beside a root helper that was still
+  the old one. With a copy, nothing changes until `vigil setup`, and then all
+  of it does.
+- **The root helper cannot live in the keg.** Homebrew's prefix is writable by
+  the user, and what runs as root must not be. `setup` installs it root-owned
+  under `/Library/Application Support/vigil`.
+- **launchd may not execute from `~/Documents`.** A checkout there cannot be
+  what the LaunchAgent runs, and a symlink back into it is refused the same
+  way.
 
-Trade-off: edits to the source repo do not auto-propagate to the running daemon.
-`vigil reload` re-syncs (rebuild + copy install binaries, heal the PATH symlink,
-re-render the plist, then bootout→bootstrap) in one shot — no `kickstart -k`.
-`setup` and `reload` build first and then continue as the `vigil` just built:
-the binary on PATH is older than the source it installs, and left to finish the
-job it rendered the plist and wrote the menu-bar shim as the old code would. A
-symlink in the install dir back to the source tree would NOT have helped, because
-TCC denies launchd from following symlinks into `~/Documents/` just as it denies
-direct execution.
+Earlier versions of this note gave another reason, and it is wrong: that the
+copy keeps privacy grants stable. Measured on 2026-12-24 (macOS 27.2): macOS
+has no privacy record for `vigil-lock-helper`. A copy of it with another
+signature hash, at another path, passed every check of `vigil lock doctor`,
+because the grant in use is the Accessibility grant of the app that started it
+(Ghostty, SwiftBar). Only a binary that is its own responsible process gets a
+record of its own, and that record names its path and exact hash: a probe run
+that way was denied and recorded as `cdhash H"…"`. Nothing in Vigil runs the
+helper that way.
+
+`setup` and `reload` record the `vigil` they were run from, as given
+(`/opt/homebrew/bin/vigil`, links and all), in `<install_dir>/installed-from`.
+`origin.rs` compares what runs (the daemon and lock helper in `install_dir`,
+the root helper in the root tree) byte for byte with the three binaries beside
+that `vigil`. The menu asks once a second and reads the files again only when
+one was replaced; `status` and `doctor` ask when run.
+
+| What it finds | Menu | `status`, `doctor` |
+| --- | --- | --- |
+| They match | nothing | `doctor`: `state: current` |
+| They differ: after `brew upgrade`, or after a `reload` that left an older root helper | `Update`, **Finish the update…** runs that `vigil`'s `setup` | "an update is ready (run vigil setup)" |
+| That `vigil` is gone: `brew uninstall` before `vigil uninstall` | `Removed`, **Uninstall…** runs the installed copy's `uninstall` | the command to run |
+
+A `vigil` in a checkout builds the workspace first (`cargo build --release`)
+and continues as the `vigil` just built: the binary you ran is older than the
+source it installs, and left to finish the job it rendered the plist and wrote
+the menu-bar shim as the old code would. A `vigil` anywhere else is installed
+as it is and never calls cargo. Nothing links a dev build onto `PATH`.
+
+`vigil reload` copies the daemon and the lock helper again, re-renders the
+plist and goes bootout→bootstrap, never `kickstart -k`. It stages the root
+helper but cannot install it, having no password: the menu then says `Update`
+until `setup` has run.

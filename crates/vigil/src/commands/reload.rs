@@ -1,7 +1,8 @@
 //! `vigil reload` — re-sync the install binary + re-render the plist + bounce
 //! launchd (§4.3, §2.2.4).
 //!
-//! Build and continue as the fresh `vigil` → `cmd_sync_install` → re-render the
+//! In a checkout, build and continue as the fresh `vigil` → `cmd_sync_install`
+//! (copy the binaries beside the running `vigil`) → re-render the
 //! plist if present → `stop` (bootout, then wait until it is gone) → `start`
 //! (bootstrap + enable + bounded wait) → restart an installed menu-bar plugin →
 //! done.
@@ -20,8 +21,8 @@ use vigil::service::{MacosLaunchdInstaller, ServiceInstaller, StartState, StopSt
 
 use super::tui::Tui;
 use super::{
-    cmd_sync_install, continue_as_built, die, interactive, link_vigil_onto_path,
-    load_config_or_exit, require_admin_allowed_or_die, user_plist_path,
+    cmd_sync_install, continue_as_built, die, interactive, load_config_or_exit,
+    require_admin_allowed_or_die, user_plist_path,
 };
 
 /// `vigil reload [--yes|--non-interactive]`.
@@ -43,9 +44,8 @@ pub fn run(args: Vec<OsString>) -> ! {
 
     // The clack-style UI, bound once to the interactive gate. When false (--yes,
     // piped, CI) EVERY method falls back to the byte-frozen plain lines below —
-    // including the shared install helpers' (`cmd_sync_install` /
-    // `link_vigil_onto_path`) detail lines, which route to the exact plain lines
-    // reload has always printed.
+    // including the shared install helper's (`cmd_sync_install`) detail lines,
+    // which route to the exact plain lines reload has always printed.
     let ui = Tui::new(interactive(yes));
 
     let installer = MacosLaunchdInstaller::new();
@@ -58,12 +58,9 @@ pub fn run(args: Vec<OsString>) -> ! {
         "re-syncing install binary",
         "  1. re-syncing install binary",
     );
-    let dev_vigil = match cmd_sync_install(&cfg, ui) {
-        Ok(p) => p,
-        Err(e) => die(&e),
-    };
-    // Heal the PATH symlink (creates it if missing; refreshes a stale one).
-    link_vigil_onto_path(&dev_vigil, ui);
+    if let Err(e) = cmd_sync_install(&cfg, ui) {
+        die(&e);
+    }
     pb.done("install binary re-synced");
 
     // 2. Re-render the plist if present (pick up plist changes — the reason

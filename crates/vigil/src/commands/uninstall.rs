@@ -6,11 +6,13 @@
 //! LaunchAgent plist → turn sleep back on if the release could not, and remove
 //! privileged helper + newsyslog + legacy sudoers → clear local files (rm
 //! baseline, rm -rf install dir, the menu-bar plugin and SwiftBar's folders for
-//! it, logs, config, PATH symlink).
-//! SwiftBar itself stays installed. What macOS records on its own (launchd enable
-//! overrides, Login Items, privacy grants) has no per-item remover and is named
-//! in the outro. When run in a TTY without `--yes`, a single destructive confirm
-//! gates the whole flow.
+//! it, logs, config, and the PATH symlink an older `setup` made).
+//! SwiftBar itself stays installed, and so does the `vigil` that Homebrew
+//! installed: the outro names `brew uninstall vigil`. What macOS records on its
+//! own (launchd enable overrides, Login Items) has no per-item remover and is
+//! named in the outro, with the Accessibility grant `vigil lock` ran under: that
+//! one belongs to the app that started it. When run in a TTY without `--yes`, a
+//! single destructive confirm gates the whole flow.
 
 use std::ffi::OsString;
 
@@ -35,6 +37,24 @@ use super::{
 
 /// Turns sleep back on without the root helper. Run with `sudo`.
 const ENABLE_SLEEP: [&str; 4] = ["/usr/bin/pmset", "-a", "disablesleep", "0"];
+
+/// Remove the `~/.local/bin/vigil` link that `setup` made before Vigil had a
+/// package: a link to a dev build, `<checkout>/target/release/vigil`. Anything
+/// else at that path is not ours and stays. True iff the link was removed.
+fn remove_dev_link(link: &std::path::Path) -> bool {
+    std::fs::read_link(link).is_ok_and(|target| target.ends_with("target/release/vigil"))
+        && std::fs::remove_file(link).is_ok()
+}
+
+/// True if `vigil` is in a Homebrew keg, `<prefix>/Cellar/vigil/<version>/`:
+/// what `brew uninstall vigil` removes, and `vigil uninstall` cannot.
+fn in_homebrew(vigil: &std::path::Path) -> bool {
+    let Some(dir) = vigil::origin::beside(vigil) else {
+        return false;
+    };
+    let mut parts = dir.components().map(|part| part.as_os_str());
+    parts.any(|part| part == "Cellar") && parts.next().is_some_and(|name| name == "vigil")
+}
 
 /// What the release attempt left of `SleepDisabled`.
 #[derive(Debug, PartialEq, Eq)]
@@ -139,6 +159,8 @@ pub fn run(args: Vec<OsString>) -> ! {
     }
 
     let installer = MacosLaunchdInstaller::new();
+    // Read before the install dir goes, and the record with it.
+    let homebrew = vigil::origin::recorded(&cfg).is_some_and(|vigil| in_homebrew(&vigil));
     // Read before the daemon stops: that clears both.
     let recorded = recorded_hold(
         std::fs::read_to_string(&cfg.baseline_file).ok().as_deref(),
@@ -296,7 +318,7 @@ pub fn run(args: Vec<OsString>) -> ! {
     pb.done("privileged helper removed");
 
     // 5. clear local files: state, install dir, menu-bar plugin, logs, config,
-    //    PATH symlink.
+    //    the PATH symlink of an older setup.
     ui.rail_space();
     let pb = ui.step("clearing local files", "  5. clearing local files");
     if std::path::Path::new(&cfg.baseline_file).is_file() {
@@ -348,12 +370,12 @@ pub fn run(args: Vec<OsString>) -> ! {
         let _ = std::fs::remove_dir(parent);
     }
     removed("config", &cfg.config_file, config);
-    // The PATH symlink setup made; a real file there is not ours.
-    let link = super::bin_link_path();
-    if super::remove_managed_symlink(&link) {
+    let link =
+        std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(".local/bin/vigil");
+    if remove_dev_link(&link) {
         pb.detail(
-            &format!("PATH symlink: removed {link}"),
-            &format!("     PATH symlink: removed {link}"),
+            &format!("PATH symlink: removed {}", link.display()),
+            &format!("     PATH symlink: removed {}", link.display()),
         );
     }
     pb.done("local files cleared");
@@ -361,13 +383,14 @@ pub fn run(args: Vec<OsString>) -> ! {
     // Outro: rail bottom (interactive) or the verbatim plain completion lines.
     // macOS keeps its own records of Vigil, and has no per-item remover for them.
     let left = [
+        homebrew.then_some("Homebrew still has the vigil command: brew uninstall vigil"),
         swiftbar.map(|_| "SwiftBar is still installed: brew uninstall --cask swiftbar"),
         Some(
             "macOS keeps its own launchd and Login Items records of Vigil; they name files that are gone",
         ),
         Some(
-            "an Input Monitoring or Accessibility grant for vigil-lock-helper stays \
-             listed in System Settings → Privacy & Security until you remove it",
+            "vigil lock ran under the Accessibility grant of the app that started it \
+             (your terminal, SwiftBar): that grant is the app's, and stays",
         ),
     ];
     if ui.is_interactive() {
@@ -543,6 +566,46 @@ mod tests {
             true,
         );
         assert_eq!(left, Leftover::OurHold);
+    }
+
+    #[test]
+    fn only_the_link_to_a_dev_build_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("vigil");
+
+        std::os::unix::fs::symlink("/x/vigil/target/release/vigil", &link).unwrap();
+        assert!(remove_dev_link(&link));
+        assert!(std::fs::symlink_metadata(&link).is_err(), "link removed");
+        assert!(!remove_dev_link(&link), "already gone");
+
+        // A link somebody else made, and a real file.
+        std::os::unix::fs::symlink("/opt/homebrew/bin/vigil", &link).unwrap();
+        assert!(!remove_dev_link(&link));
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, b"a real user binary").unwrap();
+        assert!(!remove_dev_link(&link));
+        assert_eq!(std::fs::read(&link).unwrap(), b"a real user binary");
+    }
+
+    #[test]
+    fn a_keg_is_homebrews_to_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let keg = dir.path().join("Cellar/vigil/0.1.0/libexec/bin");
+        let bin = dir.path().join("bin");
+        let checkout = dir.path().join("vigil/target/release");
+        for folder in [&keg, &bin, &checkout] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("vigil"), "").unwrap();
+        }
+        // As `brew` links it: `<prefix>/bin/vigil` into the keg.
+        std::fs::remove_file(bin.join("vigil")).unwrap();
+        std::os::unix::fs::symlink(keg.join("vigil"), bin.join("vigil")).unwrap();
+
+        assert!(in_homebrew(&bin.join("vigil")));
+        assert!(in_homebrew(&keg.join("vigil")));
+        assert!(!in_homebrew(&checkout.join("vigil")));
+        assert!(!in_homebrew(&dir.path().join("gone/vigil")));
     }
 
     #[test]

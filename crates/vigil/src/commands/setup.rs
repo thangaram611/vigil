@@ -16,9 +16,8 @@ use vigil::service::{MacosLaunchdInstaller, ServiceInstaller, StartState};
 
 use super::tui::Tui;
 use super::{
-    LEGACY_SUDOERS_FILE, bin_link_path, cmd_sync_install, continue_as_built, die,
-    helper_plist_path, interactive, is_built, link_vigil_onto_path, load_config_or_exit,
-    require_admin_allowed_or_die, user_plist_path,
+    LEGACY_SUDOERS_FILE, cmd_sync_install, continue_as_built, die, helper_plist_path, interactive,
+    is_built, load_config_or_exit, require_admin_allowed_or_die, user_plist_path,
 };
 
 /// `vigil setup [--dry-run] [--verbose] [--yes|--non-interactive]`.
@@ -97,14 +96,9 @@ pub fn run(args: Vec<OsString>) -> ! {
     // 2. install user daemon (TCC copy-out, BEFORE the plist points at it).
     ui.rail_space();
     let pb = ui.step("installing user daemon", "  2. installing user daemon");
-    let dev_vigil = match cmd_sync_install(&cfg, ui) {
-        Ok(p) => p,
-        Err(e) => die(&e),
-    };
-    // Put `vigil` on the user's PATH (symlink into ~/.local/bin). It points at the
-    // dev build in the repo so `setup`/`reload` can rebuild from source; the
-    // installed copy at {install}/bin is only for the LaunchAgent daemon.
-    link_vigil_onto_path(&dev_vigil, ui);
+    if let Err(e) = cmd_sync_install(&cfg, ui) {
+        die(&e);
+    }
     pb.done("user daemon installed");
 
     // 3. install privileged power helper (root LaunchDaemon + IPC dirs +
@@ -263,14 +257,7 @@ fn dry_run_summary(cfg: &VigilConfig, verbose: bool) {
     anstream::println!("    state dir:        {}", cfg.state_dir);
     anstream::println!("    log dir:          {}", cfg.log_dir);
     anstream::println!("    install dir:      {}", cfg.install_dir);
-    let dev_target = super::resolve_repo_root()
-        .map(|r| format!("{}/target/release/vigil", r.display()))
-        .unwrap_or_else(|| "(vigil dev build, resolved at install time)".to_string());
-    anstream::println!(
-        "    PATH symlink:     {} -> {}",
-        bin_link_path(),
-        dev_target
-    );
+    anstream::println!("    installs from:    {}", installs_from());
     anstream::println!("    LaunchAgent:      {}", user_plist_path().display());
     match vigil::swiftbar::plugin_dir() {
         Some(dir) => anstream::println!(
@@ -353,14 +340,9 @@ fn cmd_install_root_helper<I: ServiceInstaller>(cfg: &VigilConfig, installer: &I
     sudo_install_dir("0755", "root", "wheel", &cfg.power_response_dir);
 
     // The Rust vigil-root-helper binary (5.5 deferral resolved, §4.10). Source is
-    // the cargo-built release binary already copied into {install}/bin by
-    // cmd_sync_install; dest is the root tree, mode 0755 root:wheel.
+    // the copy cmd_sync_install staged in {install}/bin; dest is the root tree,
+    // mode 0755 root:wheel.
     let helper_src = format!("{}/bin/vigil-root-helper", cfg.install_dir);
-    if !std::path::Path::new(&helper_src).is_file() {
-        // Build it on demand if sync_install did not (sync builds vigil +
-        // lock-helper; the root helper is the 2nd binary in the vigil crate).
-        build_root_helper(cfg);
-    }
     sudo_install_file("0755", "root", "wheel", &helper_src, &cfg.root_helper);
 
     // The helper plist (0644 root:wheel) rendered to a temp, then installed.
@@ -397,33 +379,17 @@ fn cmd_install_root_helper<I: ServiceInstaller>(cfg: &VigilConfig, installer: &I
     );
 }
 
-/// `cargo build --release --bin vigil-root-helper` and copy it into
-/// `{install}/bin/vigil-root-helper` so the privileged install has a source.
-fn build_root_helper(cfg: &VigilConfig) {
-    let Some(repo_root) = super::resolve_repo_root() else {
-        die("could not resolve repo root to build vigil-root-helper");
-    };
-    let manifest = repo_root.join("Cargo.toml");
-    let status = std::process::Command::new("cargo")
-        .arg("build")
-        .arg("--quiet")
-        .arg("--release")
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .arg("--bin")
-        .arg("vigil-root-helper")
-        .status();
-    match status {
-        Ok(s) if s.success() => {}
-        _ => die("failed to build vigil-root-helper"),
+/// Where the binaries come from, for the dry run: the directory of the running
+/// `vigil`, or the one a checkout builds into.
+fn installs_from() -> String {
+    if let Some(repo) = super::resolve_repo_root() {
+        return format!("{} (built first: cargo build --release)", repo.display());
     }
-    let target = super::cargo_target_dir(&manifest)
-        .unwrap_or_else(|| repo_root.join("target").to_string_lossy().into_owned());
-    let src = format!("{target}/release/vigil-root-helper");
-    let dst = format!("{}/bin/vigil-root-helper", cfg.install_dir);
-    if let Err(e) = super::install_binary(&src, &dst, 0o755) {
-        die(&format!("failed to stage vigil-root-helper: {e}"));
-    }
+    super::running_vigil()
+        .ok()
+        .and_then(|vigil| vigil::origin::beside(&vigil))
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_else(|| "(the directory of the running vigil)".to_string())
 }
 
 // ── sudo / launchctl wrappers (each is a privileged boundary) ─────────────────

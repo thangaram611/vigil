@@ -10,7 +10,10 @@ fn bin() -> Command {
 fn version_is_exact() {
     let out = bin().arg("--version").output().unwrap();
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "vigil 0.1.0-dev\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!("vigil ", env!("CARGO_PKG_VERSION"), "\n")
+    );
 }
 
 #[test]

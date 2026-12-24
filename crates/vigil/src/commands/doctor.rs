@@ -18,6 +18,7 @@ use std::path::Path;
 use vigil::activity::scan::Agent;
 use vigil::check::{CheckEngine, CheckMode, HelperInspection, StatusSnapshot};
 use vigil::config::VigilConfig;
+use vigil::origin::Origin;
 
 use super::{load_config_or_exit, now_unix};
 
@@ -160,6 +161,29 @@ fn hold_lease(helper: &HelperInspection) -> Result<String, String> {
     }
 }
 
+/// The "installed copy" rows: where it came from, and how it stands to that.
+/// `Err` is a warning, not a fault: an older copy works. `None` when there is
+/// neither a copy nor a record of one.
+fn installed_copy(
+    origin: &Origin,
+    cfg: &VigilConfig,
+    installed: bool,
+) -> Option<(String, Result<String, String>)> {
+    let from = |vigil: &Path| vigil.display().to_string();
+    match origin {
+        Origin::Current(vigil) => Some((from(vigil), Ok("current".into()))),
+        Origin::Changed(vigil) | Origin::Gone(vigil) => Some((
+            from(vigil),
+            Err(super::install_notice(origin, cfg).unwrap_or_default()),
+        )),
+        Origin::Unknown if installed => Some((
+            "not recorded".into(),
+            Err("unknown (run vigil setup)".into()),
+        )),
+        Origin::Unknown => None,
+    }
+}
+
 /// Render the full grouped checklist + three-state resolution. Returns the exit
 /// code (0 ready/ready-with-warnings, 1 needs-repair/not-installed).
 fn render_doctor(cfg: &VigilConfig, snap: &StatusSnapshot, verbose: bool) -> i32 {
@@ -289,6 +313,17 @@ fn render_doctor(cfg: &VigilConfig, snap: &StatusSnapshot, verbose: bool) -> i32
     } else {
         anstream::println!("    log dir:       missing");
         errs += 1;
+    }
+
+    // installed copy: what runs, against the `vigil` it was installed from.
+    let origin = vigil::origin::of(cfg);
+    if let Some((from, state)) = installed_copy(&origin, cfg, is_executable(&daemon_bin)) {
+        anstream::println!();
+        anstream::println!("  installed copy");
+        anstream::println!("    from:          {from}");
+        warns += u32::from(state.is_err());
+        let (Ok(row) | Err(row)) = state;
+        anstream::println!("    state:         {row}");
     }
 
     // providers
@@ -594,6 +629,44 @@ fn render_assertion_rows(snap: &StatusSnapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_installed_copy_is_judged_against_where_it_came_from() {
+        let cfg = vigil::config::load("/nonexistent/vigil.conf", None).unwrap();
+        let brewed = std::path::PathBuf::from("/opt/homebrew/bin/vigil");
+        let row = |origin: &Origin, installed| installed_copy(origin, &cfg, installed);
+
+        assert_eq!(row(&Origin::Unknown, false), None, "nothing installed");
+        assert_eq!(
+            row(&Origin::Current(brewed.clone()), true),
+            Some(("/opt/homebrew/bin/vigil".into(), Ok("current".into())))
+        );
+        for (label, origin, from, why) in [
+            (
+                "after an upgrade",
+                Origin::Changed(brewed.clone()),
+                "/opt/homebrew/bin/vigil",
+                "run vigil setup",
+            ),
+            (
+                "the package removed first",
+                Origin::Gone(brewed),
+                "/opt/homebrew/bin/vigil",
+                "/bin/vigil' uninstall",
+            ),
+            (
+                "installed before there was a record",
+                Origin::Unknown,
+                "not recorded",
+                "run vigil setup",
+            ),
+        ] {
+            let (shown, state) = row(&origin, true).expect(label);
+            assert_eq!(shown, from, "{label}");
+            let warning = state.expect_err(label);
+            assert!(warning.contains(why), "{label}: {warning}");
+        }
+    }
 
     #[test]
     fn the_hold_lease_is_the_running_helpers() {

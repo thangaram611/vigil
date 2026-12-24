@@ -59,6 +59,10 @@ pub fn run(args: Vec<OsString>) -> ! {
             anstream::println!("vigil status");
             anstream::println!();
             render_summary(snap, cfg.battery_floor_pct, now);
+            // The last line of the service block, only when there is something to do.
+            if let Some(notice) = super::install_notice(&vigil::origin::of(&cfg), &cfg) {
+                anstream::println!("    installed:     {notice}");
+            }
             anstream::println!();
             if verbose {
                 render_evidence(snap);

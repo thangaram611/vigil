@@ -14,7 +14,7 @@ cargo test
 cargo test --features helper-test-seam   # only when touching the root-helper boundary
 ```
 
-The LaunchAgent runs the install snapshot in `~/Library/Application Support/vigil/bin/`, not the dev build. After a code change, `vigil reload` — then check `vigil doctor`. `reload` also restarts the menu-bar stream.
+This Mac runs the Homebrew release: `vigil` on `PATH` is Homebrew's, and launchd runs the copy `vigil setup` made in `~/Library/Application Support/vigil/bin/`. To try a change on the running Mac, run the dev build by its path: `./target/release/vigil reload` (it builds first), then `./target/release/vigil doctor`. `reload` also restarts the menu-bar stream. It cannot install the root helper: when that changed, the menu says `Update` until the user has run `./target/release/vigil setup`, which asks for a password. `vigil setup` puts the release back.
 
 ## Invariants
 
@@ -22,6 +22,7 @@ The LaunchAgent runs the install snapshot in `~/Library/Application Support/vigi
 - **The root helper is a privilege boundary.** It accepts only `engage`, `release`, `status`, and runs fixed argv: `pmset` to set and read `SleepDisabled`, plus `ioreg` and `pmset sleepnow` when a hold expires. Never build a privileged command from request content. A hold ends 50 s after the last `engage`; only the daemon's main loop renews it, never another thread, because a renewal says the guards are alive.
 - **Thermal and battery guards outrank everything**, including `vigil mode on`.
 - **The closed-lid follow-ups are load-bearing** (`power/lid.rs`): `sleepnow` after a release, startup recovery's included (the root helper runs it when a hold expires), `displaysleepnow` when the lid closes under a hold. macOS does neither by itself; the measurements are in [`docs/apple-silicon-lid-closed.md`](./docs/apple-silicon-lid-closed.md). A shutdown release is the exception: `reload` over SSH must not sleep the Mac. Do not remove them as "redundant".
+- **An install changes only in `setup` and `reload`.** They copy the three binaries beside the `vigil` that ran them and record it; `origin.rs` compares what runs with that. Homebrew only builds: its install, post-install and test steps are sandboxed away from `~/Library`, `/Library` and launchd, and a formula has no uninstall step. Never point launchd, the root helper's plist or the menu-bar shim at the keg: the prefix is user-writable, and `brew upgrade` would swap the daemon under an older root helper.
 - **`status` and `doctor` are read-only.** They never write, refresh, or GC state.
 - **The menu-bar stream must not exit by itself.** SwiftBar starts a streamable plugin once and restarts it only on a refresh, so a stream that ends leaves the last menu frozen. Never change a plugin's type under the same file name: SwiftBar keeps the old schedule and starts a new never-ending stream on every run.
 - **A companion job needs both halves.** A live execution record and a live runtime under a live bridge. A record alone can be left `running` by a crash, and a process alone is not a job.
@@ -30,3 +31,13 @@ The LaunchAgent runs the install snapshot in `~/Library/Application Support/vigi
 ## Workflow
 
 Single-user repo: commit to `main`, no feature branches. Latest crate versions, no pins.
+
+## Release
+
+A release is a tag `vX.Y.Z` on `main`, a GitHub release with its notes and no files, and `Formula/vigil.rb` in `thangaram611/homebrew-tap` pointing at the tag's tarball. Between releases `crates/vigil/Cargo.toml` carries the next version with `-dev`. Ask before each step that publishes: the push, the tag, the release, the tap.
+
+1. Drop `-dev` from the version, `cargo build` for `Cargo.lock`, and give the CHANGELOG a `## X.Y.Z — date` section. Run the suite. Commit.
+2. Rehearse the formula before anything is public, from a tarball of `HEAD`: [`docs/release.md`](./docs/release.md) has the commands.
+3. `git push origin main`, `git tag vX.Y.Z`, `git push origin vX.Y.Z`, then `gh release create vX.Y.Z` with the CHANGELOG section as its notes.
+4. In the tap, set `url` and `sha256` in `Formula/vigil.rb`. `brew upgrade vigil` (or `brew install thangaram611/tap/vigil`), `brew test vigil` and `brew audit --strict vigil` must pass before the tap is pushed.
+5. Set the next version with `-dev`. Commit.

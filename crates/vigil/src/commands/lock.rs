@@ -306,10 +306,15 @@ fn lock_doctor(cfg: &VigilConfig, args: Vec<OsString>) -> i32 {
 
     // Remediation hints only when at least one permission is missing. A ready run
     // prints just the table, the helper line, and the readiness verdict.
+    // macOS gives these to the app that starts the helper, not to the helper:
+    // measured on 2026-12-24, it has no privacy record of its own.
     if doctor_should_print_hints(ready) {
         anstream::println!();
-        anstream::println!("System Settings > Privacy & Security > Input Monitoring");
-        anstream::println!("System Settings > Privacy & Security > Accessibility");
+        anstream::println!(
+            "Switch on the app you start vigil lock from: your terminal, or SwiftBar."
+        );
+        anstream::println!("  System Settings > Privacy & Security > Accessibility");
+        anstream::println!("  System Settings > Privacy & Security > Input Monitoring");
         anstream::println!();
     }
 
@@ -655,9 +660,7 @@ fn require_helper(cfg: &VigilConfig) -> Result<(), i32> {
     let p = std::path::Path::new(path);
     if !p.is_file() {
         anstream::println!("vigil lock: missing helper at {path}");
-        anstream::println!(
-            "  run: vigil setup (or vigil reload) to build and install vigil-lock-helper"
-        );
+        anstream::println!("  run: vigil setup (or vigil reload) to install vigil-lock-helper");
         return Err(EX_ERROR);
     }
     if !is_executable(p) {

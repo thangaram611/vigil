@@ -56,10 +56,13 @@ CGEventTapPlacement::HeadInsertEventTap
 CGEventTapOptions::Default
 ```
 
-The helper still needs macOS privacy grants for the installed helper binary:
+The helper still needs macOS privacy grants. macOS gives them to the app that
+starts it (the terminal `vigil lock` is typed in, or SwiftBar), not to the
+helper, which has no privacy record of its own (measured 2026-12-24, macOS
+27.2):
 
-- Input Monitoring / listen event access
-- Accessibility / assistive access
+- Accessibility / assistive access. With it the listen-event check passes too.
+- Input Monitoring / listen event access, where that check still fails.
 
 `vigil lock doctor` verifies those grants and also creates/enables a short-lived
 production-shaped tap. Do not treat boolean privacy preflights alone as proof
