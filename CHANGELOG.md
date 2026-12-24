@@ -6,6 +6,26 @@ The sections below 0.1.0 are history at a high level, from before Vigil had
 releases. Per-commit detail lives in `git log`; scope lives in
 [`ROADMAP.md`](./ROADMAP.md).
 
+## 0.1.3 — 2026-12-24
+
+- **One uninstall.** Removing Vigil took `vigil uninstall`, then `brew uninstall
+  vigil`. Now `vigil uninstall` ends by asking whether to remove the `vigil`
+  command too, and on a yes it runs `brew uninstall vigil` itself. A no keeps
+  the command for a later `vigil setup`.
+- **Homebrew refuses `brew uninstall vigil` while Vigil is set up.** That
+  command alone left the root helper, the LaunchAgent and the newsyslog rule
+  behind: a formula has no uninstall step, so it cannot run Vigil's. Homebrew
+  does refuse to remove a formula that another installed one depends on. So
+  `vigil setup` now ends by installing a second formula from the tap,
+  `vigil-uninstall-first`, which holds one README and depends on `vigil`. Its
+  name is what Homebrew's refusal says. `vigil uninstall` removes it. `vigil
+  doctor` says whether it is there; a marker that cannot be installed is a
+  warning, and the next `setup` tries again.
+- Measured on the way: `brew upgrade` and `brew reinstall` of `vigil` run as
+  before with the marker installed, and leave it alone. Locking a file in the
+  keg instead was ruled out: `brew uninstall` deleted the rest of the keg and
+  left it half removed.
+
 ## 0.1.2 — 2026-12-24
 
 - **The notice's first row is its action.** The menu's notice was three rows: a
