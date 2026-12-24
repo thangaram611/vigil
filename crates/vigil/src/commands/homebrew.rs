@@ -82,10 +82,25 @@ impl Homebrew {
         shown(self.brew(&["update"]))
     }
 
-    /// True if the tap has a newer `vigil` than the one installed: asked about
-    /// one by name, `brew outdated` exits 1 when it is outdated.
-    pub(crate) fn has_newer_vigil(&self) -> bool {
-        quietly(self.brew(&["outdated", &format!("{TAP}/vigil")])).is_err()
+    /// Whether the tap has a newer `vigil` than the one installed. Asked about
+    /// one by name, `brew outdated` prints the name and exits 1 when it is
+    /// outdated. It exits 1 for a formula it cannot find too, and prints only
+    /// an error then (measured 2026-12-24, Homebrew 7.0.22): that is an `Err`,
+    /// with the last thing it said.
+    pub(crate) fn has_newer_vigil(&self) -> Result<bool, String> {
+        let vigil = format!("{TAP}/vigil");
+        let out = self
+            .brew(&["outdated", &vigil])
+            .output()
+            .map_err(|e| format!("brew did not run: {e}"))?;
+        let named = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some(&vigil));
+        match (out.status.success(), named) {
+            (true, _) => Ok(false),
+            (false, true) => Ok(true),
+            (false, false) => Err(last_words(&out.stderr)),
+        }
     }
 
     /// Build and link the newer `vigil`. Shows what `brew` prints.
@@ -93,9 +108,21 @@ impl Homebrew {
         shown(self.brew(&["upgrade", &format!("{TAP}/vigil")]))
     }
 
-    /// The `vigil` that Homebrew has linked.
+    /// The `vigil` of the keg Homebrew has now: its link in `bin`, or the one
+    /// in `opt` for a keg that is not linked. An upgrade leaves such a keg
+    /// unlinked (`upgrade/installer.rb`, `formula_installer.rb`, 7.0.22), and
+    /// whatever else is at `bin/vigil` then is not ours to run.
     pub(crate) fn vigil(&self) -> PathBuf {
-        self.prefix.join("bin/vigil")
+        let link = self.prefix.join("bin/vigil");
+        let ours = vigil::origin::beside(&link)
+            .ok()
+            .and_then(|dir| Self::of(&dir))
+            .is_some_and(|brew| brew.prefix == self.prefix);
+        if ours {
+            link
+        } else {
+            self.prefix.join("opt/vigil/bin/vigil")
+        }
     }
 
     /// Become `brew uninstall vigil`. This process may be the `vigil` in the
@@ -119,9 +146,14 @@ fn quietly(mut brew: Command) -> Result<(), String> {
     if out.status.success() {
         return Ok(());
     }
-    let said = String::from_utf8_lossy(&out.stderr);
+    Err(last_words(&out.stderr))
+}
+
+/// The last thing a `brew` that failed said.
+fn last_words(stderr: &[u8]) -> String {
+    let said = String::from_utf8_lossy(stderr);
     let last = said.lines().rev().find(|line| !line.trim().is_empty());
-    Err(last.unwrap_or("brew failed").trim().to_string())
+    last.unwrap_or("brew failed").trim().to_string()
 }
 
 #[cfg(test)]

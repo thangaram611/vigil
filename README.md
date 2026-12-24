@@ -115,7 +115,7 @@ launchd and the menu-bar plugin run the copy, never the Homebrew keg. An install
 vigil upgrade
 ```
 
-One command. It runs `brew update`, and stops there if Homebrew has no newer version and the installed copy is current. Otherwise it asks for your password, before the build, and changes nothing if `sudo` refuses. Then it does the two steps you could do by hand:
+One command. It runs `brew update`, and stops there if Homebrew has no newer version and the installed copy is current. If there is a newer one it asks for your password before the build, and changes nothing if `sudo` refuses. Then it does the two steps you could do by hand:
 
 ```bash
 brew upgrade vigil

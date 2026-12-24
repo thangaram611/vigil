@@ -39,7 +39,12 @@ pub fn run() -> ! {
             "brew update failed, so it could not be checked whether a newer version exists. Nothing was changed.",
         );
     }
-    if brew.has_newer_vigil() {
+    let newer = brew.has_newer_vigil().unwrap_or_else(|e| {
+        die(&format!(
+            "Homebrew could not say whether there is a newer version ({e}). Nothing was changed."
+        ))
+    });
+    if newer {
         anstream::println!("vigil: there is a newer version; your password first, then the build");
         require_sudo_or_die("nothing was changed");
         anstream::println!("vigil: building it (brew upgrade, a minute or more)");
@@ -56,7 +61,8 @@ pub fn run() -> ! {
 
     anstream::println!("vigil: installing the copy that runs (vigil setup)");
     // Become it: the upgrade may have deleted the file this process runs from,
-    // and the new version is the one that knows how it is installed.
+    // and the new version is the one that knows how it is installed. It is the
+    // `vigil` of Homebrew's keg, by whichever of its links leads there.
     let vigil = brew.vigil();
     let error = Command::new(&vigil).arg("setup").exec();
     let vigil = vigil.display();

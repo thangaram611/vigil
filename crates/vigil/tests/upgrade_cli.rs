@@ -13,22 +13,40 @@ use std::process::{Command, Stdio};
 const BREW: &str = r#"#!/bin/sh
 root='ROOT'
 echo "brew $* (HOMEBREW_NO_AUTO_UPDATE=$HOMEBREW_NO_AUTO_UPDATE)" >> "$root/calls"
-echo "brew says $1"
 cellar="$root/prefix/Cellar/vigil"
 link="$root/prefix/bin/vigil"
 case "$1" in
-update) test ! -e "$root/update-fails" ;;
-outdated) test ! -e "$root/newer" ;;
+update)
+    echo "brew says update"
+    test ! -e "$root/update-fails"
+    ;;
+outdated)
+    # As Homebrew does it (7.0.22): exit 1 and the name for an outdated formula,
+    # exit 1 and only an error for one it cannot find.
+    if test -e "$root/outdated-fails"; then
+        echo 'Warning: something' >&2
+        echo 'Error: No available formula' >&2
+        exit 1
+    fi
+    if test -e "$root/newer"; then
+        echo thangaram611/tap/vigil
+        exit 1
+    fi
+    ;;
 upgrade)
-    # As Homebrew does it: the link goes for as long as it builds.
-    rm "$link"
+    echo "brew says upgrade"
+    # As Homebrew does it: the link goes for as long as it builds. A keg that
+    # was not linked stays so, and only `opt` leads to the new one.
+    test -e "$root/unlinked" || rm "$link"
     if test -e "$root/build-fails"; then
         ln -s "$cellar/1/libexec/bin/vigil" "$link"
         exit 1
     fi
-    mkdir -p "$cellar/2/libexec"
+    mkdir -p "$cellar/2/libexec" "$cellar/2/bin" "$root/prefix/opt"
     cp -R "$root/built" "$cellar/2/libexec/bin"
-    ln -s "$cellar/2/libexec/bin/vigil" "$link"
+    ln -s ../libexec/bin/vigil "$cellar/2/bin/vigil"
+    ln -sfn "$cellar/2" "$root/prefix/opt/vigil"
+    test -e "$root/unlinked" || ln -s "$cellar/2/libexec/bin/vigil" "$link"
     rm -r "$cellar/1"
     ;;
 *) exit 99 ;;
@@ -138,8 +156,8 @@ impl Mac {
         vigil
     }
 
-    /// Something the scripts look for: `newer`, `update-fails`, `build-fails`,
-    /// `sudo-refuses`.
+    /// Something the scripts look for: `newer`, `update-fails`, `outdated-fails`,
+    /// `build-fails`, `unlinked`, `sudo-refuses`.
     fn given(&self, what: &str) {
         std::fs::write(self.path(what), "").unwrap();
     }
@@ -285,6 +303,19 @@ fn a_failed_update_ends_it_before_anything_changes() {
 }
 
 #[test]
+fn a_brew_that_cannot_say_whether_there_is_one_ends_it() {
+    let mac = Mac::new();
+    mac.given("outdated-fails");
+    let ran = mac.upgrade();
+    assert_eq!(ran.code, Some(1));
+    assert_eq!(mac.calls(), [UPDATE, OUTDATED]);
+    assert_eq!(
+        ran.err,
+        "vigil: Homebrew could not say whether there is a newer version (Error: No available formula). Nothing was changed.\n"
+    );
+}
+
+#[test]
 fn a_refused_password_costs_no_build() {
     let mac = Mac::new();
     mac.given("newer");
@@ -344,16 +375,38 @@ fn a_package_that_is_gone_is_not_upgraded() {
     );
 }
 
+/// `brew unlink vigil`, and something else named `vigil` where the link was.
+/// Homebrew upgrades the keg and leaves it unlinked.
+#[test]
+fn an_unlinked_package_is_set_up_from_its_own_keg_and_no_stranger_is_run() {
+    let mac = Mac::new();
+    mac.given("newer");
+    mac.given("unlinked");
+    std::fs::remove_file(mac.path("prefix/bin/vigil")).unwrap();
+    let stranger = "#!/bin/sh\necho \"a stranger: $*\" >> 'ROOT/calls'\n";
+    mac.script("prefix/bin/vigil", stranger);
+    let ran = mac.upgrade();
+    assert_eq!(ran.code, Some(0), "{}", ran.err);
+    assert_eq!(
+        mac.calls(),
+        [UPDATE, OUTDATED, "sudo -v", UPGRADE, "vigil 2: setup"]
+    );
+    assert_eq!(mac.pid(), ran.pid);
+}
+
 #[test]
 fn a_setup_that_cannot_be_started_is_named() {
     let mac = Mac::new();
     mac.never_set_up();
     let vigil = mac.put_real_vigil("prefix/Cellar/vigil/1/libexec/bin/vigil");
-    let link = mac.path("prefix/bin/vigil");
-    std::fs::remove_file(&link).unwrap();
+    // No link, and no `opt` either: this prefix never had one.
+    std::fs::remove_file(mac.path("prefix/bin/vigil")).unwrap();
     let ran = mac.run(&vigil, &["upgrade"]);
     assert_eq!(ran.code, Some(1));
-    let run_this = format!("To finish the upgrade: '{}' setup\n", link.display());
+    let run_this = format!(
+        "To finish the upgrade: '{}' setup\n",
+        mac.path("prefix/opt/vigil/bin/vigil").display()
+    );
     assert!(ran.err.ends_with(&run_this), "{}", ran.err);
 }
 

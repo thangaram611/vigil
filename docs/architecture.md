@@ -642,24 +642,38 @@ Then, in this order:
    an upgrade it fetches only if its last fetch is older than a day, or than
    five minutes for a formula named with its tap. A release cut a minute ago
    could be missed. If this fails, nothing else is tried.
-2. **Is there a newer version?** `brew outdated thangaram611/tap/vigil` exits 1
-   when there is. When there is not and the installed copy is current, that is
-   the end, and no password was asked. When there is not and the copy is behind
-   the package (a `brew upgrade` by hand, or no `setup` yet), only step 5 is
-   left.
+2. **Is there a newer version?** `brew outdated thangaram611/tap/vigil` prints
+   the name and exits 1 when there is. It exits 1 for an error too, with
+   nothing on stdout: then nobody knows, and that is the end. When there is no
+   newer one and the installed copy is current, that is the end as well, and no
+   password was asked. When the copy is behind the package (a `brew upgrade` by
+   hand, or no `setup` yet), only step 5 is left.
 3. **`sudo -v`.** `setup` needs the password at the end. Asked only there, a
    refusal would come after a build of a minute or more, with the new command
    beside the old daemon. `sudo` cannot say without a password whether the
    account may use it, so there is no quieter check.
 4. **`brew upgrade thangaram611/tap/vigil`**. If it fails, the command ends
-   there. The copy that runs is not in the keg, so it was not touched, and
-   Homebrew links the old keg again.
-5. **`exec <prefix>/bin/vigil setup`.** Homebrew has deleted the old keg by
-   then, and with it, maybe, the file this process runs from. And only the new
-   version knows how it is installed: the old process must not finish the job
-   with old code. Plain `setup` is the one thing an old version asks of a newer
-   one. It asks before it starts, and runs its own `sudo -v`, which is silent
-   while the first answer holds (5 minutes by default).
+   there. The copy that runs is not in the keg, so it was not touched.
+5. **`exec` of the new keg's `vigil setup`.** Homebrew has deleted the old keg
+   by then, and with it, maybe, the file this process runs from. And only the
+   new version knows how it is installed: the old process must not finish the
+   job with old code. Plain `setup` is the one thing an old version asks of a
+   newer one. It asks before it starts, and runs its own `sudo -v`, which is
+   silent while the first answer holds (5 minutes by default). The `vigil` is
+   `<prefix>/bin/vigil` when that leads into Homebrew's keg. A keg that was not
+   linked stays unlinked through an upgrade, and something else may be at that
+   path: then it is `<prefix>/opt/vigil/bin/vigil`, which Homebrew keeps for
+   every keg.
+
+What it does not do:
+
+- **It is not a health check.** "Nothing to upgrade" says that the copy is the
+  package's, not that Vigil runs. A `setup` that failed halfway, after it had
+  copied the binaries, is finished by `vigil setup`; `vigil doctor` says what
+  is missing.
+- **A second refusal is possible.** If the build outlasts sudo's 5 minutes,
+  `setup` asks again. Refused then, the new package waits for `vigil setup`
+  beside the old copy, as after a `brew upgrade` by hand.
 
 Read from Homebrew's source, 7.0.22, on 2026-12-24:
 
@@ -668,13 +682,17 @@ Read from Homebrew's source, 7.0.22, on 2026-12-24:
   named with its tap. `HOMEBREW_NO_AUTO_UPDATE` is read there, not by `brew
   update`.
 - `cmd/update.sh`: `brew update` leaves a tap's clone alone when it is at its
-  remote's commit, uncommitted changes included. Otherwise it stashes those,
-  does not put them back, and rebases local commits. That matters on the Mac
+  remote's commit, uncommitted changes included. Otherwise it stashes those and
+  rebases local commits, and puts the stash back only in developer mode, which
+  a developer command such as `brew audit` switches on. That matters on the Mac
   where the tap is edited before a release is pushed.
-- `cmd/outdated.rb`: the exit code is 1 when a formula asked about by name is
-  outdated.
+- `cmd/outdated.rb`, `brew.rb`: the exit code is 1 when a formula asked about
+  by name is outdated, and 1 for an error.
 - `install/formula_installers.rb`: an upgrade unlinks the old keg before it
-  builds, and links it again if the build fails.
+  builds. If the build fails it tries to link it again, and says nothing if
+  that fails too.
+- `upgrade/installer.rb`, `formula_installer.rb`: a keg that was not linked is
+  upgraded without being linked. Only its `opt` link is made.
 - `utils/sudo.sh`, `system_command.rb`, `sandbox.rb`: Homebrew resets sudo's
   timestamp only when one of its own commands first needs `sudo`. Building a
   formula does not, and a build has a terminal of its own. So the password given
@@ -684,11 +702,13 @@ Read from Homebrew's source, 7.0.22, on 2026-12-24:
   build with. A no exits 1, and `vigil upgrade` stops there as for a failed
   build.
 
-Measured the same day, with 0.1.3 the newest: `brew outdated
-thangaram611/tap/vigil` printed nothing and exited 0; `brew upgrade --dry-run`
-of it warned "already installed" and exited 0; and with admin rights switched
-off, `sudo -n -k -l` answered "a password is required".
+Measured the same day:
 
-Not yet run against a real newer release: the tests play Homebrew with a script
-(`tests/upgrade_cli.rs`).
-
+- With 0.1.3 the newest, `brew outdated thangaram611/tap/vigil` printed nothing
+  and exited 0, and `brew upgrade --dry-run` of it warned "already installed"
+  and exited 0.
+- With the tap's formula pointed at a newer version, `brew outdated` printed
+  `thangaram611/tap/vigil` and exited 1. For a formula that does not exist it
+  printed only an error, and exited 1 as well.
+- With admin rights switched off, `sudo -n -k -l` answered "a password is
+  required".
