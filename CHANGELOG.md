@@ -6,6 +6,19 @@ The sections below 0.1.0 are history at a high level, from before Vigil had
 releases. Per-commit detail lives in `git log`; scope lives in
 [`ROADMAP.md`](./ROADMAP.md).
 
+## 0.1.1 — 2026-12-24
+
+Nothing Vigil does has changed. This release exists to take the upgrade for
+real: `brew upgrade vigil`, the `Update` notice, `vigil setup`.
+
+Measured on the way to it, with 0.1.0 installed from the tap:
+
+- With the daemon stopped (`kill -STOP`), the root helper ended the hold by
+  itself: `SleepDisabled` was back at 0 after 43 s. Continued, the daemon took
+  the hold again within a second and logged `hold not seen`.
+- `vigil uninstall` with a `sudo` that refuses removed nothing, and asked
+  `sudo` only to validate.
+
 ## 0.1.0 — 2026-12-24
 
 The first release. It holds what Vigil did before it had releases, and what it
