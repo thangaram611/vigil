@@ -345,15 +345,31 @@ without creating files, GC, provider list commands or helper requests. Status
 JSON schema 3 separates fresh `activity` from `cached_policy` and includes policy
 age/identity plus per-session evidence, reason and foreground wait. It replaces
 legacy active/total pidfile ratios with explicit working/waiting/idle/unknown
-counts, detected hosts, wrappers and uncertain demand.
+counts, detected hosts, wrappers and uncertain demand. Schema 4 adds
+`power_helper.last_answer_age_secs`, and `responsiveness` beside it takes three
+values where it had one.
 
 The helper view validates static installation/IPC permissions and reads launchd
-and the pid and start time of the helper that runs. Responsiveness is
-**unchecked**: presence does not verify a responsive helper. This is a warning,
-so doctor and power doctor exit 0 when required static checks pass. Concrete
-missing/invalid installation remains an error. `status` always exits 0 except
-for invalid usage. Operational power paths retain the separate helper IPC
-contract.
+and the pid and start time of the helper that runs. Presence does not verify a
+responsive helper, and asking it would write a request. But the daemon asks while
+it holds, every 15 s, and each answer is a `resp.<id>` that only root can create:
+the mtime of the newest one is when the helper last answered. Diagnostics list the
+response directory and `lstat` it; they open no answer. "A hold is on" is what the
+daemon's tick says, under the same rule as the summary: fresh, and provably the
+running daemon's.
+
+| Situation | Responsiveness | Warning |
+| --- | --- | --- |
+| hold on, last answer at most 35 s old | **ok** | no |
+| hold on, no answer for longer: two renewals in a row, before the 50 s lease ends | **silent** | yes |
+| no hold on, or a tick that cannot be trusted | **unchecked** | no |
+
+The daemon cannot ask while the Mac sleeps, so for 35 s after a wake a missing
+answer is **unchecked**, not **silent**. The words are the same in
+`power_helper.responsiveness` of the JSON, with the age in `last_answer_age_secs`.
+Warnings leave the exit code at 0. Concrete missing/invalid installation remains an
+error. `status` always exits 0 except for invalid usage. Operational power paths
+retain the separate helper IPC contract.
 
 ## Why a root helper instead of runtime sudo
 

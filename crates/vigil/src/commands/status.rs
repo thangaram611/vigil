@@ -292,12 +292,13 @@ fn render_evidence(snap: &StatusSnapshot) {
     } else {
         "not loaded"
     };
+    let (Ok(answers) | Err(answers)) = snap.power_helper.responsiveness_row();
 
     anstream::println!("  evidence: service");
     anstream::println!("    launchd:      {}", yes_no(snap.launchd_loaded));
     anstream::println!("    daemon pid:    {daemon_pid}");
     anstream::println!("    scan:          {scan}");
-    anstream::println!("    root helper:   {helper}; responsiveness unchecked");
+    anstream::println!("    root helper:   {helper}; responsiveness {answers}");
     anstream::println!();
     anstream::println!("  evidence: a scan made just now");
     anstream::println!(

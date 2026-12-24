@@ -157,17 +157,17 @@ fn flat_json(s: &str) -> BTreeMap<String, String> {
 // ── status --json ─────────────────────────────────────────────────────────────
 
 #[test]
-fn status_json_version_is_first_key_and_three() {
+fn status_json_version_is_first_key_and_four() {
     let sbx = Sandbox::new("jsonver");
     let (code, out, _err) = run(&["status", "--json"], &sbx);
     assert_eq!(code, 0, "status --json always exits 0");
-    // The opening `{` then `"version": 3,` as the FIRST key.
+    // The opening `{` then `"version": 4,` as the FIRST key.
     let mut lines = out.lines();
     assert_eq!(lines.next(), Some("{"));
     assert_eq!(
         lines.next(),
-        Some("  \"version\": 3,"),
-        "version must be the first key with value 3"
+        Some("  \"version\": 4,"),
+        "version must be the first key with value 4"
     );
 }
 
@@ -205,7 +205,7 @@ fn status_json_schema_is_complete_and_deterministic() {
     }
 
     // The deterministic (fixture-pinned / clean-state) values.
-    assert_eq!(m["version"], "3");
+    assert_eq!(m["version"], "4");
     assert_eq!(m["launchd_loaded"], "false");
     assert_eq!(m["daemon_pid"], "null");
     assert_eq!(m["daemon_scan_state"], "\"unloaded\"");
@@ -387,6 +387,7 @@ fn status_verbose_adds_provider_roots_and_assertions() {
         "  evidence: service",
         "    launchd:      no",
         "    scan:          not running",
+        "    root helper:   not loaded; responsiveness unchecked (asked only while a hold is on)",
         "  evidence: a scan made just now",
         "    sessions:      0 working / 0 waiting / 0 idle /",
         "  evidence: power",
@@ -559,6 +560,120 @@ fn diagnostics_are_read_only_including_helper_ipc() {
             "{args:?} must not write even transient IPC requests"
         );
     }
+}
+
+/// Stands in for the daemon: the process table shows `vigil daemon`, run from the
+/// sandbox's installed `vigil`. It is bash, waiting for input that never comes. It
+/// ends by itself after 5 minutes, and at once when the test's end of the pipe goes.
+struct StandInDaemon(std::process::Child);
+
+impl StandInDaemon {
+    fn start(sbx: &Sandbox) -> Self {
+        use std::os::unix::process::CommandExt;
+        // A link, not a copy: macOS kills a copy of a system binary.
+        let installed = sbx.root.join("install/bin/vigil");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/bin/bash", &installed).unwrap();
+        // The script that `daemon` names, in the current directory.
+        std::fs::write(sbx.root.join("daemon"), "read -t 300\n").unwrap();
+        let child = Command::new(installed)
+            .arg0("vigil")
+            .arg("daemon")
+            .current_dir(&sbx.root)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = format!("{}\n", child.id());
+        std::fs::write(sbx.state_dir().join("daemon.pid"), pid).unwrap();
+        // It is loaded.
+        write_exec(&sbx.root.join("stub-bin/launchctl"), "#!/bin/sh\nexit 0\n");
+        Self(child)
+    }
+}
+
+impl Drop for StandInDaemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// While the daemon holds, the answers the root helper left say whether it still
+/// answers. Without a hold, or with a tick that is not the running daemon's,
+/// nobody asks it, and an old answer says nothing.
+#[test]
+fn responsiveness_is_read_from_the_answers_to_a_hold() {
+    use vigil::daemon::tick::{self, TickSnapshot};
+    let sbx = Sandbox::new("answers");
+    let answers = format!("root/helper/responses/{}", vigil::config::get_uid());
+    let answers = sbx.root.join(answers);
+    std::fs::create_dir_all(&answers).unwrap();
+    let daemon = StandInDaemon::start(&sbx);
+    let started = vigil::procscan::ProcScanner::process_start(daemon.0.id()).unwrap();
+    let now = chrono::Utc::now().timestamp();
+    // In the future is just now, however slow the Mac that runs this test is.
+    let (just_now, long_ago) = (now + 3600, now - 1000);
+    for (label, engaged, daemon_start, answered, want) in [
+        ("nothing answered", true, started, None, "silent"),
+        ("just answered", true, started, Some(just_now), "ok"),
+        ("no hold", false, started, Some(just_now), "unchecked"),
+        (
+            "another daemon's tick",
+            true,
+            started - 1,
+            Some(just_now),
+            "unchecked",
+        ),
+        // Last: the text below is about this one.
+        ("answered long ago", true, started, Some(long_ago), "silent"),
+    ] {
+        let tick = TickSnapshot {
+            pid: daemon.0.id(),
+            daemon_start: Some(daemon_start),
+            updated_at: just_now,
+            engaged,
+            ..Default::default()
+        };
+        tick::write_tick(&sbx.state_dir().join("daemon.tick"), &tick).unwrap();
+        if let Some(at) = answered {
+            let at = std::time::Duration::from_secs(at.try_into().unwrap());
+            let answer = std::fs::File::create(answers.join("resp.1")).unwrap();
+            answer.set_modified(std::time::UNIX_EPOCH + at).unwrap();
+        }
+        let (_, out, _) = run(&["status", "--json"], &sbx);
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let helper = &value["power_helper"];
+        assert_eq!(helper["responsiveness"], want, "{label}: {out}");
+        let age = helper["last_answer_age_secs"].as_i64();
+        match answered {
+            None => assert_eq!(age, None, "{label}"),
+            Some(at) if at == just_now => assert_eq!(age, Some(0), "{label}"),
+            Some(_) => assert!(age >= Some(1000), "{label}: {age:?}"),
+        }
+    }
+
+    let before = tree_snapshot(&sbx.root);
+    for (args, head) in [
+        (
+            &["status", "--verbose"][..],
+            "    root helper:   loaded; responsiveness ",
+        ),
+        (&["doctor"], "    responsiveness: "),
+        (&["doctor", "--power"], "  responsiveness:     "),
+    ] {
+        let (_, out, _) = run(args, &sbx);
+        let row = out.lines().find_map(|line| line.strip_prefix(head));
+        let row = row.unwrap_or_else(|| panic!("{args:?}: {out}"));
+        assert!(
+            row.starts_with("silent (no answer for 1"),
+            "{args:?}: {row}"
+        );
+        assert!(
+            row.ends_with("s; a hold is renewed every 15s; run vigil setup)"),
+            "{args:?}: {row}"
+        );
+    }
+    assert_eq!(before, tree_snapshot(&sbx.root), "read-only");
 }
 
 fn tree_snapshot(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {

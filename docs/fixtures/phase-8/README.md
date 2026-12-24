@@ -85,5 +85,6 @@ A fresh read-only subagent independently passed the core/live cases and found
 no remaining actionable blocker. The [final installed acceptance](../phase-8-implementation/installed-acceptance.json)
 records matching release/install hashes, schema 2 with a matching daemon
 identity, and two concurrent acknowledged refreshes. `doctor` exited 0 with
-the expected warning that helper responsiveness is unchecked by read-only
-diagnostics.
+the warning, expected at the time, that helper responsiveness is unchecked by
+read-only diagnostics. Since December 24, 2026 unchecked is not a warning: the
+helper is asked only while a hold is on, and its answer files are the evidence.

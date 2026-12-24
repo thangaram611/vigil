@@ -7,7 +7,7 @@ use crate::power::assertions::Assertion;
 
 /// The schema version (decision Q2). Prepended as the new FIRST `--json` key with
 /// a trailing comma. Bump on any key add/remove/reorder.
-pub const STATUS_JSON_VERSION: u32 = 3;
+pub const STATUS_JSON_VERSION: u32 = 4;
 
 /// Escape dynamic strings, including every JSON control character.
 fn json_escape(s: &str) -> String {
@@ -233,7 +233,7 @@ mod tests {
         assert_eq!(opt_num(Some(-3i64)), "-3");
     }
 
-    use crate::check::{DaemonScanState, HelperInspection, ProviderRoot};
+    use crate::check::{DaemonScanState, HelperInspection, ProviderRoot, Responsiveness};
 
     /// Build a provider root with the given dynamic strings.
     fn provider(home: &str, session_dir: &str) -> ProviderRoot {
@@ -283,7 +283,8 @@ mod tests {
                 process_pid: None,
                 process_start: None,
                 ipc_permissions_valid: true,
-                responsiveness: "unchecked",
+                responsiveness: Responsiveness::Unchecked,
+                last_answer_age_secs: None,
             },
             power_assertions_state: "ok".to_string(),
             // a quote in process, a backslash in type.

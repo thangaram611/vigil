@@ -9,8 +9,8 @@
 //!   - `errs>0  && markers>0` → needs repair         → exit 1
 //!   - `errs>0  && markers==0`→ not installed        → exit 1
 //!
-//! Unchecked helper responsiveness is a warning. Invalid installation remains
-//! an error. `doctor --power` follows the same read-only distinction.
+//! Helper responsiveness is read from the answers a hold leaves; only silence is a
+//! warning. Invalid installation remains an error. `doctor --power` does the same.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -162,6 +162,12 @@ fn hold_lease(helper: &HelperInspection) -> Result<String, String> {
     }
 }
 
+/// How many of the root helper's rows are warnings, in either doctor.
+fn helper_warnings(helper: &HelperInspection) -> u32 {
+    u32::from(helper.binary_valid && hold_lease(helper).is_err())
+        + u32::from(helper.responsiveness_row().is_err())
+}
+
 /// The "installed copy" rows: where it came from, and how it stands to that.
 /// `Err` is a warning, not a fault: an older copy works. `None` when there is
 /// neither a copy nor a record of one.
@@ -189,7 +195,7 @@ fn installed_copy(
 /// code (0 ready/ready-with-warnings, 1 needs-repair/not-installed).
 fn render_doctor(cfg: &VigilConfig, snap: &StatusSnapshot, verbose: bool) -> i32 {
     let mut errs = 0u32;
-    let mut warns = 0u32;
+    let mut warns = helper_warnings(&snap.power_helper);
     let mut install_markers = 0u32;
 
     anstream::println!("vigil doctor");
@@ -228,9 +234,7 @@ fn render_doctor(cfg: &VigilConfig, snap: &StatusSnapshot, verbose: bool) -> i32
     anstream::println!("    power mode:    best-effort");
     if snap.power_helper.binary_valid {
         anstream::println!("    binary:        ok");
-        let lease = hold_lease(&snap.power_helper);
-        warns += u32::from(lease.is_err());
-        let (Ok(row) | Err(row)) = lease;
+        let (Ok(row) | Err(row)) = hold_lease(&snap.power_helper);
         anstream::println!("    hold lease:    {row}");
     } else {
         anstream::println!("    binary:        missing or invalid (run vigil setup)");
@@ -248,8 +252,8 @@ fn render_doctor(cfg: &VigilConfig, snap: &StatusSnapshot, verbose: bool) -> i32
         anstream::println!("    IPC dirs:      missing or invalid (run vigil setup)");
         errs += 1;
     }
-    anstream::println!("    responsiveness: unchecked (read-only diagnostics)");
-    warns += 1;
+    let (Ok(row) | Err(row)) = snap.power_helper.responsiveness_row();
+    anstream::println!("    responsiveness: {row}");
     anstream::println!(
         "    launchd:       {}",
         if snap.power_helper.launchd_loaded {
@@ -458,16 +462,12 @@ fn render_power(snap: &StatusSnapshot, verbose: bool) -> i32 {
         anstream::println!("  root helper:        FAIL (missing or invalid installation)");
         errs += 1;
     }
-    let mut warnings = "1 warning (responsiveness unchecked)";
     if snap.power_helper.binary_valid {
-        let lease = hold_lease(&snap.power_helper);
-        if lease.is_err() {
-            warnings = "2 warnings (responsiveness unchecked, see hold lease)";
-        }
-        let (Ok(row) | Err(row)) = lease;
+        let (Ok(row) | Err(row)) = hold_lease(&snap.power_helper);
         anstream::println!("  hold lease:         {row}");
     }
-    anstream::println!("  responsiveness:     unchecked (read-only diagnostics; warning)");
+    let (Ok(row) | Err(row)) = snap.power_helper.responsiveness_row();
+    anstream::println!("  responsiveness:     {row}");
     anstream::println!("  thermal:            {}", snap.thermal);
     anstream::println!("  battery:            {}", snap.battery);
     anstream::println!("  power assertions:   {}", power_assertions_summary(snap));
@@ -488,7 +488,12 @@ fn render_power(snap: &StatusSnapshot, verbose: bool) -> i32 {
 
     anstream::println!();
     if errs == 0 {
-        anstream::println!("result: static power path checks passed with {warnings}");
+        let warns = helper_warnings(&snap.power_helper);
+        if warns > 0 {
+            anstream::println!("result: static power path checks passed with {warns} warning(s)");
+        } else {
+            anstream::println!("result: static power path checks passed");
+        }
         return 0;
     }
     anstream::println!("result: {errs} power path check(s) failed");
@@ -640,6 +645,7 @@ fn render_assertion_rows(snap: &StatusSnapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vigil::check::Responsiveness;
 
     #[test]
     fn the_installed_copy_is_judged_against_where_it_came_from() {
@@ -679,21 +685,82 @@ mod tests {
         }
     }
 
+    /// An installed root helper, seen while no hold is on.
+    fn helper(secs: Option<u64>, installed: i64, started: Option<i64>) -> HelperInspection {
+        HelperInspection {
+            binary_valid: true,
+            hold_lease_secs: secs,
+            binary_modified: Some(installed),
+            launchdaemon_valid: true,
+            launchd_loaded: true,
+            process_pid: started.map(|_| 848),
+            process_start: started,
+            ipc_permissions_valid: true,
+            responsiveness: Responsiveness::Unchecked,
+            last_answer_age_secs: None,
+        }
+    }
+
+    #[test]
+    fn the_root_helper_warns_only_when_something_is_wrong() {
+        use Responsiveness::{Ok, Silent, Unchecked};
+        for (label, lease, responsiveness, age, row, warnings) in [
+            ("held", Some(50), Ok, Some(6), "ok (answered 6s ago)", 0),
+            (
+                "idle, an answer left over",
+                Some(50),
+                Unchecked,
+                Some(200),
+                "unchecked (asked only while a hold is on)",
+                0,
+            ),
+            (
+                "silent",
+                Some(50),
+                Silent,
+                Some(48),
+                "silent (no answer for 48s; a hold is renewed every 15s; run vigil setup)",
+                1,
+            ),
+            (
+                "silent, nothing left",
+                Some(50),
+                Silent,
+                None,
+                "silent (no answer; a hold is renewed every 15s; run vigil setup)",
+                1,
+            ),
+            (
+                "an old helper, idle",
+                None,
+                Unchecked,
+                None,
+                "unchecked (asked only while a hold is on)",
+                1,
+            ),
+            (
+                "an old helper, silent",
+                None,
+                Silent,
+                Some(48),
+                "silent (no answer for 48s; a hold is renewed every 15s; run vigil setup)",
+                2,
+            ),
+        ] {
+            let helper = HelperInspection {
+                responsiveness,
+                last_answer_age_secs: age,
+                ..helper(lease, 100, Some(100))
+            };
+            let (Result::Ok(shown) | Err(shown)) = helper.responsiveness_row();
+            assert_eq!(shown, row, "{label}");
+            assert_eq!(helper_warnings(&helper), warnings, "{label}");
+        }
+    }
+
     #[test]
     fn the_hold_lease_is_the_running_helpers() {
-        let row = |secs, installed, started: Option<i64>| {
-            hold_lease(&HelperInspection {
-                binary_valid: true,
-                hold_lease_secs: secs,
-                binary_modified: Some(installed),
-                launchdaemon_valid: true,
-                launchd_loaded: true,
-                process_pid: started.map(|_| 848),
-                process_start: started,
-                ipc_permissions_valid: true,
-                responsiveness: "unchecked",
-            })
-        };
+        let row = |secs, installed, started| hold_lease(&helper(secs, installed, started));
         assert_eq!(row(Some(50), 100, Some(100)), Ok("ok (50s)".to_string()));
         assert_eq!(row(Some(50), 100, Some(101)), Ok("ok (50s)".to_string()));
         for (label, row, why) in [

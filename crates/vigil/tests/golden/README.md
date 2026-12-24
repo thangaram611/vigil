@@ -1,7 +1,7 @@
 # Golden fixtures
 
 Byte-exact reference output. Service files preserve the retired Bash captures.
-Status JSON now pins the version 3 schema: fresh session activity, separately
+Status JSON now pins the version 4 schema: fresh session activity, separately
 labeled cached daemon policy and read-only helper installation evidence.
 Change a fixture together with the renderer it pins and explain why.
 

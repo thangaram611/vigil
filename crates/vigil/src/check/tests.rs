@@ -1,4 +1,4 @@
-//! Read-only diagnostic classification and version 3 JSON golden checks.
+//! Read-only diagnostic classification and version 4 JSON golden checks.
 
 use super::*;
 use crate::config::VigilConfig;
@@ -270,7 +270,8 @@ fn json_clean_matches_golden_byte_for_byte() {
         process_pid: None,
         process_start: None,
         ipc_permissions_valid: false,
-        responsiveness: "unchecked",
+        responsiveness: Responsiveness::Unchecked,
+        last_answer_age_secs: None,
     };
     // The fixture has no observed host: a recent file is uncertain fallback,
     // never an exact active session. Ignore unrelated real hosts in this golden.
@@ -282,7 +283,7 @@ fn json_clean_matches_golden_byte_for_byte() {
 
     let expected = sbx.golden("status_clean.json");
     sbx.clear_fixture_env();
-    assert_eq!(got, expected, "status --json version 3 golden");
+    assert_eq!(got, expected, "status --json version 4 golden");
 }
 
 #[test]
@@ -313,7 +314,8 @@ fn json_assertions_ok_state_projects_holders() {
         process_pid: None,
         process_start: None,
         ipc_permissions_valid: false,
-        responsiveness: "unchecked",
+        responsiveness: Responsiveness::Unchecked,
+        last_answer_age_secs: None,
     };
     // The fixture has no observed host: a recent file is uncertain fallback,
     // never an exact active session. Ignore unrelated real hosts in this golden.
@@ -367,6 +369,74 @@ fn the_hold_lease_is_what_the_root_helper_answers() {
         None,
         "a root helper from before the lease"
     );
+}
+
+// ── whether the root helper answers ───────────────────────────────────────────
+
+#[test]
+fn responsiveness_follows_the_hold_and_the_last_answer() {
+    use Responsiveness::{Ok, Silent, Unchecked};
+    let awake = 86_400;
+    let limit = SILENT_AFTER;
+    for (label, held, answer_age, awake, want) in [
+        ("a recent answer", true, Some(6), awake, Ok),
+        ("a hold just taken: its answer", true, Some(0), awake, Ok),
+        ("the limit", true, Some(limit), awake, Ok),
+        ("past the limit", true, Some(limit + 1), awake, Silent),
+        ("no answer at all", true, None, awake, Silent),
+        (
+            "no hold, a leftover answer",
+            false,
+            Some(6),
+            awake,
+            Unchecked,
+        ),
+        ("no hold, an old answer", false, Some(299), awake, Unchecked),
+        ("no hold, no answer", false, None, awake, Unchecked),
+        // The answers are from before the sleep, or already swept.
+        ("just woke, slept 2 h", true, Some(7200), 3, Unchecked),
+        ("just woke, answers swept", true, None, limit, Unchecked),
+        ("awake past the limit", true, Some(7200), limit + 1, Silent),
+        ("the same, swept", true, None, limit + 1, Silent),
+        ("answered since the wake", true, Some(1), 3, Ok),
+    ] {
+        assert_eq!(responsiveness(held, answer_age, awake), want, "{label}");
+    }
+}
+
+/// `vigil-root-helper --serve` looks once a second, so an answer can be that late.
+#[test]
+fn one_lost_renewal_is_not_silence_and_two_are_before_the_lease_ends() {
+    const POLL: i64 = 1;
+    let every = i64::try_from(RENEW_EVERY.as_secs()).unwrap();
+    let lease = i64::try_from(crate::helper::HOLD_LEASE.as_secs()).unwrap();
+    assert!(
+        2 * every + POLL < SILENT_AFTER,
+        "one lost, the next is late"
+    );
+    assert!(SILENT_AFTER < 3 * every, "two lost");
+    assert!(SILENT_AFTER < lease);
+}
+
+#[test]
+fn the_last_answer_is_the_newest_by_name_and_lstat_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(last_answer(&dir.path().join("absent")), None);
+    let write = |name: &str, at: i64| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, "status=ok\n").unwrap();
+        set_mtime(&path, at);
+        // Not even its owner can open it.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    };
+    write(".resp.4.99", FIXED_NOW + 9); // still being written
+    write("seed", FIXED_NOW + 9);
+    assert_eq!(last_answer(dir.path()), None);
+    write("resp.1", FIXED_NOW - 20);
+    write("resp.2", FIXED_NOW - 5);
+    write("resp.3", FIXED_NOW - 35);
+    assert_eq!(last_answer(dir.path()), Some(FIXED_NOW - 5));
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────

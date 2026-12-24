@@ -270,7 +270,7 @@ The icon is an eye: Vigil keeps watch while the Mac stays awake.
 | `vigil upgrade` | Upgrade the Homebrew package, then run the new version's `setup`. |
 | `vigil start` / `vigil stop` | Bootstrap or boot out the LaunchAgent, and open or quit SwiftBar with it. |
 | `vigil reload` | Copy the daemon and lock helper again and restart launchd, without a password. It leaves the root helper as it is. |
-| `vigil status` | Say whether the Mac is staying awake, why, and who is working. `--verbose` adds the evidence; `--json` is schema version 3. |
+| `vigil status` | Say whether the Mac is staying awake, why, and who is working. `--verbose` adds the evidence; `--json` is schema version 4. |
 | `vigil refresh` | Request and acknowledge one daemon evaluation; consume release grace when automatic demand is zero. |
 | `vigil doctor` | Diagnose installation readiness. |
 | `vigil doctor --power` | Focus on `pmset`, helper, `caffeinate`, and assertion state. |
@@ -359,11 +359,14 @@ The daemon also owns a `caffeinate -i` child while active work exists. It never 
 
 `status`, `doctor` and `debug` share read-only activity collection. They read
 provider/state files and launchd state without writing, GC or helper requests.
-Helper installation and IPC permissions are checked; responsiveness is explicitly
-**unchecked**, a warning rather than a failed health probe. `doctor` and
-`doctor --power` exit 0 when required static checks pass; concrete installation
-faults remain errors. Status JSON separates fresh `activity` from `cached_policy`,
-including cache age and daemon identity, so an old policy is never a fresh session count.
+Helper installation and IPC permissions are checked. Whether the helper responds is
+read from the answers it leaves: the daemon asks it every 15 seconds, only while a
+hold is on. Responsiveness is **ok** with the age of the last answer; **silent**
+after 35 seconds without one, which is a warning; or **unchecked** when no hold is
+on, which is not. `doctor` and `doctor --power` exit 0 when required static checks
+pass; concrete installation faults remain errors. Status JSON separates fresh
+`activity` from `cached_policy`, including cache age and daemon identity, so an old
+policy is never a fresh session count.
 
 Deep dives:
 

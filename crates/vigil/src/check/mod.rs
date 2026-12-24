@@ -10,6 +10,7 @@ use crate::activity::vscode::{self, VscodeState};
 use crate::activity::{ActivityCollector, ActivitySnapshot};
 use crate::config::VigilConfig;
 use crate::daemon::tick::{self, TickSnapshot};
+use crate::power::RENEW_EVERY;
 use crate::power::assertions::{self, Assertion, AssertionsSummary};
 use crate::procscan::{ProcRecord, ProcScanner};
 
@@ -20,7 +21,7 @@ mod tests;
 // ── Check / report shapes (§2.3.1) ────────────────────────────────────────────
 
 /// Per-check severity. `Info` is informational (no counter); `Ok` is a passing
-/// check; `Warn` reports an unchecked or optional condition; `Error` is a
+/// check; `Warn` reports a degraded or optional condition; `Error` is a
 /// concrete failed check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -248,7 +249,40 @@ impl LoadProbe for RealLoadProbe {
     }
 }
 
-/// Static helper evidence. Presence never implies verified responsiveness.
+/// How long the root helper may leave a hold unanswered before it is silent: two
+/// renewals in a row. The 5 s are for the helper, which looks once a second and can
+/// be late, and for a tick's work, which holds up the next renewal: with none lost
+/// that work may take 19 s. Shorter than [`HOLD_LEASE`](crate::helper::HOLD_LEASE),
+/// so it is said before the helper would let go.
+const SILENT_AFTER: i64 = 2 * RENEW_EVERY.as_secs() as i64 + 5;
+
+/// Whether the root helper answers, as far as reading can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Responsiveness {
+    Ok,
+    Silent,
+    /// Nobody has asked, or not since the Mac woke: the daemon asks only while it
+    /// holds.
+    Unchecked,
+}
+
+/// Judge the root helper by the age of its last answer. `held` is what the daemon
+/// says, `awake_secs` how long ago the Mac last woke: the daemon cannot ask while
+/// the Mac sleeps, so after a wake it gets the same time again.
+fn responsiveness(held: bool, answer_age: Option<i64>, awake_secs: i64) -> Responsiveness {
+    let recent = |secs: i64| secs <= SILENT_AFTER;
+    if held && answer_age.is_some_and(recent) {
+        Responsiveness::Ok
+    } else if held && !recent(awake_secs) {
+        Responsiveness::Silent
+    } else {
+        Responsiveness::Unchecked
+    }
+}
+
+/// Read-only helper evidence. Presence never implies responsiveness: only a recent
+/// answer does.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct HelperInspection {
     pub binary_valid: bool,
@@ -263,10 +297,32 @@ pub struct HelperInspection {
     pub process_pid: Option<u32>,
     pub process_start: Option<i64>,
     pub ipc_permissions_valid: bool,
-    pub responsiveness: &'static str,
+    pub responsiveness: Responsiveness,
+    /// How long ago the helper last answered anyone. `None` when no answer is left:
+    /// it removes them after 5 minutes.
+    pub last_answer_age_secs: Option<i64>,
 }
 
 impl HelperInspection {
+    /// The responsiveness in words. `Err` is a warning.
+    pub fn responsiveness_row(&self) -> Result<String, String> {
+        let since = self
+            .last_answer_age_secs
+            .map(|age| format!(" for {age}s"))
+            .unwrap_or_default();
+        match self.responsiveness {
+            Responsiveness::Ok => Ok(format!(
+                "ok (answered {}s ago)",
+                self.last_answer_age_secs.unwrap_or(0)
+            )),
+            Responsiveness::Silent => Err(format!(
+                "silent (no answer{since}; a hold is renewed every {}s; run vigil setup)",
+                RENEW_EVERY.as_secs()
+            )),
+            Responsiveness::Unchecked => Ok("unchecked (asked only while a hold is on)".into()),
+        }
+    }
+
     pub fn installation_valid(&self) -> bool {
         self.binary_valid && self.launchdaemon_valid && self.ipc_permissions_valid
     }
@@ -442,9 +498,12 @@ impl CheckEngine {
         let battery = crate::battery::battery_summary(&batt_reading, cfg.battery_floor_pct);
         let cut_battery = crate::battery::live_should_cut(&batt_raw, cfg.battery_floor_pct);
 
-        // Installation and process evidence only. A health request writes IPC
-        // files, so responsiveness is deliberately unchecked in diagnostics.
-        let power_helper = inspect_helper(cfg, &records);
+        // Asking the helper would write an IPC file. The daemon asks while it
+        // holds, so the answers to it are read instead, after the tick that says so.
+        let held = scan_state == DaemonScanState::Fresh
+            && cached_policy_identity_matches
+            && tick.as_ref().is_some_and(|t| t.engaged);
+        let power_helper = inspect_helper(cfg, &records, held, now, woke_at);
 
         // 19/20. power_assertions tri-state.
         let assertions_raw = assertions::read_assertions_raw();
@@ -580,7 +639,26 @@ fn running_helper(root_helper: &str, records: &[ProcRecord]) -> Option<u32> {
         .map(|r| r.pid)
 }
 
-fn inspect_helper(cfg: &VigilConfig, records: &[ProcRecord]) -> HelperInspection {
+/// When the root helper last answered: the mtime of its newest `resp.<id>`, which
+/// only root can put there. Names and lstat only; no answer is opened.
+fn last_answer(response_dir: &Path) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::read_dir(response_dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_name().as_encoded_bytes().starts_with(b"resp."))
+        .filter_map(|entry| entry.metadata().ok())
+        .map(|m| m.mtime())
+        .max()
+}
+
+fn inspect_helper(
+    cfg: &VigilConfig,
+    records: &[ProcRecord],
+    held: bool,
+    now: i64,
+    woke_at: i64,
+) -> HelperInspection {
     use std::os::unix::fs::MetadataExt;
     let valid_file = |path: &Path, executable: bool| {
         std::fs::symlink_metadata(path).is_ok_and(|m| {
@@ -603,6 +681,8 @@ fn inspect_helper(cfg: &VigilConfig, records: &[ProcRecord]) -> HelperInspection
         .status()
         .is_ok_and(|s| s.success());
     let binary_valid = valid_file(Path::new(&cfg.root_helper), true);
+    let last_answer_age_secs =
+        last_answer(Path::new(&cfg.power_response_dir)).map(|at| (now - at).max(0));
     HelperInspection {
         binary_valid,
         hold_lease_secs: binary_valid
@@ -621,6 +701,7 @@ fn inspect_helper(cfg: &VigilConfig, records: &[ProcRecord]) -> HelperInspection
         process_start: process_pid.and_then(ProcScanner::start_of_any_user),
         ipc_permissions_valid: valid_dir(&cfg.power_request_dir, crate::config::get_uid(), 0o700)
             && valid_dir(&cfg.power_response_dir, 0, 0o755),
-        responsiveness: "unchecked",
+        responsiveness: responsiveness(held, last_answer_age_secs, now - woke_at),
+        last_answer_age_secs,
     }
 }
