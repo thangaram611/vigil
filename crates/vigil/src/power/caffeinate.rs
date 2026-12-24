@@ -104,9 +104,25 @@ impl MacCaffeinate {
     }
 }
 
+/// Start `command`, with a thread of its own to wait for it. Nothing else waits
+/// for a `caffeinate`: the daemon starts one for every hold and another each
+/// time one times out, and each stayed a zombie until the daemon ended. Three
+/// stood under a daemon 96 minutes old (2026-12-24).
+fn spawn_reaped(command: &mut std::process::Command) -> std::io::Result<u32> {
+    let mut child = command.spawn()?;
+    let pid = child.id();
+    // If the thread cannot be started the child runs all the same, and is a
+    // zombie when it ends, as before.
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
 impl CaffeinateAssertion for MacCaffeinate {
     fn spawn(&self) -> std::io::Result<u32> {
-        let child = std::process::Command::new("/usr/bin/caffeinate")
+        let mut caffeinate = std::process::Command::new("/usr/bin/caffeinate");
+        caffeinate
             .arg("-i")
             // Self-timeout backstop (see CAFFEINATE_SELF_TIMEOUT_SECS): bounds an
             // orphan's lifetime; a tracked assertion is killed on release long
@@ -118,9 +134,8 @@ impl CaffeinateAssertion for MacCaffeinate {
             // fds. caffeinate produces no output we consume.
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
-        Ok(child.id())
+            .stderr(std::process::Stdio::null());
+        spawn_reaped(&mut caffeinate)
     }
 
     fn is_alive_by_identity(&self, pid: u32) -> bool {
@@ -192,6 +207,20 @@ mod tests {
         );
         assert_eq!(MacCaffeinate::argv_basename("caffeinate -i"), "caffeinate");
         assert_eq!(MacCaffeinate::argv_basename("/bin/sleep 60"), "sleep");
+    }
+
+    /// A child that ended is gone from the process table once someone has
+    /// waited for it. Until then it is a zombie, and `kill(pid, 0)` finds it.
+    #[test]
+    fn a_child_that_ends_does_not_stay_a_zombie() {
+        let pid = spawn_reaped(&mut std::process::Command::new("/usr/bin/true")).unwrap();
+        // SAFETY: kill with signal 0 only probes for existence; no memory ops.
+        let gone = || unsafe { libc::kill(pid as libc::pid_t, 0) } == -1;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !gone() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(gone(), "pid {pid} is still in the process table");
     }
 
     #[test]
