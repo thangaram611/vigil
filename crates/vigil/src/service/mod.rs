@@ -243,7 +243,12 @@ pub fn helper_model(cfg: &VigilConfig) -> Result<HelperPlist, ServiceError> {
         program_arguments,
         run_at_load: true,
         keep_alive: true,
-        process_type: "Background".to_string(),
+        // As the daemon, and for the same reason: a hold is renewed while
+        // agents fill every core. As `Background` the helper ran at priority 4
+        // beside the daemon's 31 and left renewals untaken: four in 100
+        // minutes, two of them in a row, and once 46 s between two answers,
+        // of a lease of 50 (measured 2026-12-24, load about 100 on 15 cores).
+        process_type: "Interactive".to_string(),
         exit_timeout: 10,
         throttle_interval: 10,
         stdout_path: format!("{}/helper.out.log", cfg.power_log_dir),

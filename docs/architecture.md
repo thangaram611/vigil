@@ -148,8 +148,13 @@ evaluation. New observed work can establish a new grace cycle.
   --request-dir … --response-dir … --state-dir … --log-file … --allowed-uid …
   --allowed-user …`. The `--allowed-uid`/`--allowed-user` are baked at install
   time from the current uid/username, never from request content. Keys:
-  `RunAtLoad`, `KeepAlive`, `ProcessType=Background`, `ExitTimeOut=10`,
-  `ThrottleInterval=10`. The `KeepAlive`+`ThrottleInterval=10` pair is what
+  `RunAtLoad`, `KeepAlive`, `ProcessType=Interactive`, `ExitTimeOut=10`,
+  `ThrottleInterval=10`. `Interactive` as the daemon, and for the same reason:
+  a hold is renewed while agents fill every core. As `Background` the helper
+  ran at priority 4 beside the daemon's 31, and under a load of about 100 on 15
+  cores it left renewals untaken: four in 100 minutes, two of them in a row,
+  and once 46 s between two answers, of a lease of 50 (measured 2026-12-24).
+  The `KeepAlive`+`ThrottleInterval=10` pair is what
   makes a crashed helper restart and re-validate. There is no
   `EnvironmentVariables` dict.
 
