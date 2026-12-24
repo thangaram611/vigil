@@ -69,13 +69,29 @@ fn record_file(cfg: &VigilConfig) -> PathBuf {
 
 /// Record `vigil` as what the installed copy was made from: its path as given,
 /// links and all (`/opt/homebrew/bin/vigil` outlives the keg it points into),
-/// then the directory it is in today.
+/// or that link for a path in the keg ([`lasting`]), then the directory it is
+/// in today.
 pub fn record(cfg: &VigilConfig, vigil: &Path) -> io::Result<()> {
     let dir = beside(vigil)?;
+    let vigil = lasting(vigil, &dir);
     std::fs::write(
         record_file(cfg),
         format!("{}\n{}\n", vigil.display(), dir.display()),
     )
+}
+
+/// Homebrew's link, `<prefix>/bin/vigil`, for a `vigil` given by its path in
+/// the keg, if the link leads into that keg. The path in the keg is gone after
+/// the next upgrade, and a path that leads nowhere while the package stands
+/// reads as Homebrew building: the upgrade was never seen.
+fn lasting(vigil: &Path, dir: &Path) -> PathBuf {
+    let link = rack(vigil)
+        .and_then(|rack| rack.parent()?.parent())
+        .map(|prefix| prefix.join("bin/vigil"));
+    match link {
+        Some(link) if beside(&link).is_ok_and(|leads_to| leads_to == dir) => link,
+        _ => vigil.to_path_buf(),
+    }
 }
 
 /// The recorded `vigil` and the directory it was in, if there is a record.
@@ -233,6 +249,31 @@ mod tests {
 
         mac.setup(&two);
         assert_eq!(of(&mac.cfg), Origin::Current(mac.link.clone()));
+    }
+
+    #[test]
+    fn a_setup_run_by_the_kegs_own_path_records_the_link() {
+        let mac = mac();
+        let one = mac.keg("1");
+        mac.link_to(&one);
+        // By the path in the keg, which the next upgrade removes.
+        std::fs::copy(one.join("vigil-root-helper"), mac.staged()).unwrap();
+        std::fs::copy(mac.staged(), &mac.cfg.root_helper).unwrap();
+        record(&mac.cfg, &one.join("vigil")).unwrap();
+        let real = one.canonicalize().unwrap();
+        assert_eq!(recorded(&mac.cfg), Some((mac.link.clone(), real)));
+        assert_eq!(of(&mac.cfg), Origin::Current(mac.link.clone()));
+
+        // So the upgrade is seen: the new keg linked, the old one removed.
+        let two = mac.keg("2");
+        mac.link_to(&two);
+        std::fs::remove_dir_all(one.ancestors().nth(2).unwrap()).unwrap();
+        assert_eq!(of(&mac.cfg), Origin::Changed(mac.link.clone()));
+
+        // A link that leads elsewhere is not this keg's: the path stands as given.
+        let other = mac.keg("3");
+        record(&mac.cfg, &other.join("vigil")).unwrap();
+        assert_eq!(recorded(&mac.cfg).unwrap().0, other.join("vigil"));
     }
 
     #[test]

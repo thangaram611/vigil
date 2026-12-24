@@ -522,6 +522,9 @@ helper that way.
 they stop anything. They record two lines in `<install_dir>/installed-from`:
 the `vigil` they were run from, as given (`/opt/homebrew/bin/vigil`, links and
 all), and the directory it was really in (`…/Cellar/vigil/0.1.0/libexec/bin`).
+A `vigil` run by its path in the keg is recorded as Homebrew's link to it: that
+path is gone after the next upgrade, and a record that led nowhere while the
+package stood read as Homebrew building, so the upgrade was never seen.
 `origin.rs` asks where the first leads today, and whether the root helper in
 the root tree is byte for byte the one staged in `install_dir`. The menu asks
 once a second and reads the two helpers again only when one was replaced;
