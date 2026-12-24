@@ -120,7 +120,7 @@ pub mod fake {
         std::env::var_os(SLEEP_FILE_ENV).map(PathBuf::from)
     }
 
-    fn append_event(line: &str) {
+    pub(in crate::power) fn append_event(line: &str) {
         if let Some(p) = std::env::var_os(EVENTS_ENV)
             && let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)

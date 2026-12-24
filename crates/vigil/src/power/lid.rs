@@ -1,11 +1,12 @@
-//! The closed-lid follow-ups: what the daemon must do itself because macOS will
-//! not, measured on 2026-09-21 (`docs/apple-silicon-lid-closed.md`).
+//! The closed-lid follow-ups: what Vigil must do itself because macOS will not,
+//! measured on 2026-09-21 (`docs/apple-silicon-lid-closed.md`).
 //!
 //! - Clamshell sleep is edge-triggered on the lid closing. If sleep was disabled
 //!   at that moment, a later release leaves the Mac awake until the idle timer —
 //!   which an agent's own `caffeinate -i` also stops. So a release with the lid
 //!   closed is followed by `pmset sleepnow`; without it the thermal and battery
-//!   guards would release the hold and leave the Mac running in a bag.
+//!   guards would release the hold and leave the Mac running in a bag. The root
+//!   helper does the same when it ends a hold the daemon stopped renewing.
 //! - A held Mac neither sleeps nor display-sleeps when its lid closes, so it
 //!   does not lock. `pmset displaysleepnow` locks it without breaking the hold.
 //!
@@ -20,8 +21,8 @@ pub trait Lid {
     fn closed(&self) -> bool;
     /// Sleep the display, which locks when a password is required immediately.
     fn lock_display(&self);
-    /// Sleep the system now.
-    fn sleep_now(&self);
+    /// Sleep the system now. False if the request failed.
+    fn sleep_now(&self) -> bool;
 }
 
 /// `AppleClamshellState` and `AppleClamshellCausesSleep` from
@@ -39,17 +40,27 @@ pub fn parse_lid_closed(ioreg: &str) -> bool {
 pub struct MacLid;
 
 impl MacLid {
-    fn pmset(arg: &str) {
+    #[cfg(not(any(test, feature = "helper-test-seam")))]
+    fn pmset(arg: &str) -> bool {
         let ran = std::process::Command::new("/usr/bin/pmset")
             .arg(arg)
             .env_clear()
             .env("PATH", PINNED_PATH)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status();
-        if !ran.is_ok_and(|s| s.success()) {
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ran {
             tracing::warn!("pmset {arg} failed");
         }
+        ran
+    }
+
+    /// Compiled in instead of the real thing: a test that ran it would put this
+    /// Mac to sleep.
+    #[cfg(any(test, feature = "helper-test-seam"))]
+    fn pmset(arg: &str) -> bool {
+        panic!("pmset {arg}: a test build must use a fake lid");
     }
 }
 
@@ -67,8 +78,8 @@ impl Lid for MacLid {
         Self::pmset("displaysleepnow");
     }
 
-    fn sleep_now(&self) {
-        Self::pmset("sleepnow");
+    fn sleep_now(&self) -> bool {
+        Self::pmset("sleepnow")
     }
 }
 
@@ -93,6 +104,33 @@ pub fn follow_up(lid: &dyn Lid, was_engaged: bool, engaged: bool, held_closed: b
         lid.lock_display();
     }
     now_held_closed
+}
+
+/// Compile-time test fake, for the helper (see [`super::pmset::fake`]).
+#[cfg(any(test, feature = "helper-test-seam"))]
+pub mod fake {
+    use super::*;
+    use crate::power::pmset::fake::append_event;
+
+    /// A lid that stays as built and logs its requests beside the fake pmset's.
+    #[derive(Default)]
+    pub struct FakeLid {
+        pub closed: bool,
+        pub sleep_fails: bool,
+    }
+
+    impl Lid for FakeLid {
+        fn closed(&self) -> bool {
+            self.closed
+        }
+        fn lock_display(&self) {
+            append_event("pmset displaysleepnow");
+        }
+        fn sleep_now(&self) -> bool {
+            append_event("pmset sleepnow");
+            !self.sleep_fails
+        }
+    }
 }
 
 #[cfg(test)]
@@ -122,8 +160,9 @@ mod tests {
         fn lock_display(&self) {
             self.calls.borrow_mut().push("lock");
         }
-        fn sleep_now(&self) {
+        fn sleep_now(&self) -> bool {
             self.calls.borrow_mut().push("sleep");
+            true
         }
     }
 

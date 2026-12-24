@@ -11,3 +11,8 @@
 #
 # logfilename                  owner:group        mode  count  size  when  flags
 /private/tmp/vigil-golden-sbx/logs/daemon.log               thanga-5521:staff 644   5      1024  *     GZ
+#
+# The root helper's log, by the same rule. It too is reopened on every line, so
+# no process gets a signal (N). A name cannot have a space in it here, but a
+# pattern (G) can stand for one: `?`.
+/Library/Application?Support/vigil/helper/logs/helper.log               root:wheel 600   5      1024  *     GNZ

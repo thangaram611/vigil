@@ -157,17 +157,17 @@ fn flat_json(s: &str) -> BTreeMap<String, String> {
 // ── status --json ─────────────────────────────────────────────────────────────
 
 #[test]
-fn status_json_version_is_first_key_and_two() {
+fn status_json_version_is_first_key_and_three() {
     let sbx = Sandbox::new("jsonver");
     let (code, out, _err) = run(&["status", "--json"], &sbx);
     assert_eq!(code, 0, "status --json always exits 0");
-    // The opening `{` then `"version": 1,` as the FIRST key.
+    // The opening `{` then `"version": 3,` as the FIRST key.
     let mut lines = out.lines();
     assert_eq!(lines.next(), Some("{"));
     assert_eq!(
         lines.next(),
-        Some("  \"version\": 2,"),
-        "version must be the first key with value 2"
+        Some("  \"version\": 3,"),
+        "version must be the first key with value 3"
     );
 }
 
@@ -205,7 +205,7 @@ fn status_json_schema_is_complete_and_deterministic() {
     }
 
     // The deterministic (fixture-pinned / clean-state) values.
-    assert_eq!(m["version"], "2");
+    assert_eq!(m["version"], "3");
     assert_eq!(m["launchd_loaded"], "false");
     assert_eq!(m["daemon_pid"], "null");
     assert_eq!(m["daemon_scan_state"], "\"unloaded\"");
@@ -461,6 +461,32 @@ fn doctor_partial_install_needs_repair() {
     assert_eq!(code, 1, "needs-repair doctor exits 1");
     assert!(out.contains("state:  needs repair"), "{out}");
     assert!(out.contains("next:   vigil setup"));
+}
+
+/// The installed root helper stays until `vigil setup` replaces it, and an old
+/// one never lets go of a hold by itself.
+#[test]
+fn doctor_warns_about_a_root_helper_without_a_lease() {
+    let sbx = Sandbox::new("doclease");
+    let none = "none (this root helper predates expiring holds; run vigil setup)";
+    for (args, row) in [
+        (&["doctor"][..], format!("    hold lease:    {none}\n")),
+        (
+            &["doctor", "--power"],
+            format!("  hold lease:         {none}\n"),
+        ),
+    ] {
+        let mut cmd = bin();
+        sbx.apply_env(&mut cmd);
+        // Root-owned, and fails when asked for its lease, as an old helper does.
+        let out = cmd
+            .args(args)
+            .env("VIGIL_ROOT_HELPER", "/usr/bin/false")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&out.stdout);
+        assert!(out.contains(&row), "{args:?}: {out}");
+    }
 }
 
 #[test]

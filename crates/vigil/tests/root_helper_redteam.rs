@@ -115,3 +115,16 @@ fn allowed_uid_is_argv_validated_not_request_derived() {
         "error must mention allowed-uid, got: {stderr}"
     );
 }
+
+/// `vigil doctor` tells an old root helper from a current one by this flag, so
+/// the shipped binary answers it before the root gate.
+#[test]
+fn hold_lease_secs_is_answered_without_root() {
+    let output = Command::new(env!("CARGO_BIN_EXE_vigil-root-helper"))
+        .arg("--hold-lease-secs")
+        .env_clear()
+        .output()
+        .expect("spawn vigil-root-helper");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "50\n");
+}

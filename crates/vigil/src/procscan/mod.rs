@@ -183,6 +183,34 @@ impl ProcScanner {
             .filter(|t| *t > 0)
     }
 
+    /// Start time (unix secs) of `pid`, whoever runs it. sysinfo does not know it
+    /// for another user's process; this is where `ps` reads it.
+    pub fn start_of_any_user(pid: u32) -> Option<i64> {
+        // A `kinfo_proc` (648 bytes), which libc does not declare. It begins with
+        // the start time, a `timeval`, and that with its seconds.
+        let mut info = [0i64; 81];
+        let mut len = std::mem::size_of_val(&info);
+        let mut mib = [
+            libc::CTL_KERN,
+            libc::KERN_PROC,
+            libc::KERN_PROC_PID,
+            pid as libc::c_int,
+        ];
+        // SAFETY: the kernel writes at most `len` bytes, the size of `info`.
+        let read = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                info.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        // No such process: a success that wrote nothing.
+        (read == 0 && len > 0).then_some(info[0])
+    }
+
     /// Live detect: [`collect`](Self::collect) then [`detect_line`] over each record.
     pub fn detect(&mut self) -> Vec<AgentMatch> {
         self.collect()

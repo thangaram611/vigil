@@ -16,7 +16,7 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use vigil::activity::scan::Agent;
-use vigil::check::{CheckEngine, CheckMode, StatusSnapshot};
+use vigil::check::{CheckEngine, CheckMode, HelperInspection, StatusSnapshot};
 use vigil::config::VigilConfig;
 
 use super::{load_config_or_exit, now_unix};
@@ -143,6 +143,23 @@ fn dir_mode(path: &str) -> Option<u32> {
 
 // ── the main grouped doctor (§5.4) ────────────────────────────────────────────
 
+/// The "hold lease" row of a valid root helper. `Err` is a warning, not a fault:
+/// an old helper works, but only a release ends its hold. The lease is what the
+/// installed file says, so it counts only if that file is what runs.
+fn hold_lease(helper: &HelperInspection) -> Result<String, String> {
+    let Some(secs) = helper.hold_lease_secs else {
+        return Err("none (this root helper predates expiring holds; run vigil setup)".into());
+    };
+    match helper.process_start {
+        Some(started) if Some(started) >= helper.binary_modified => Ok(format!("ok ({secs}s)")),
+        Some(_) => Err(
+            "unknown (the running root helper is older than the installed one; run vigil setup)"
+                .into(),
+        ),
+        None => Err("unknown (no root helper is running; run vigil setup)".into()),
+    }
+}
+
 /// Render the full grouped checklist + three-state resolution. Returns the exit
 /// code (0 ready/ready-with-warnings, 1 needs-repair/not-installed).
 fn render_doctor(cfg: &VigilConfig, snap: &StatusSnapshot, verbose: bool) -> i32 {
@@ -186,6 +203,10 @@ fn render_doctor(cfg: &VigilConfig, snap: &StatusSnapshot, verbose: bool) -> i32
     anstream::println!("    power mode:    best-effort");
     if snap.power_helper.binary_valid {
         anstream::println!("    binary:        ok");
+        let lease = hold_lease(&snap.power_helper);
+        warns += u32::from(lease.is_err());
+        let (Ok(row) | Err(row)) = lease;
+        anstream::println!("    hold lease:    {row}");
     } else {
         anstream::println!("    binary:        missing or invalid (run vigil setup)");
         errs += 1;
@@ -391,6 +412,15 @@ fn render_power(snap: &StatusSnapshot, verbose: bool) -> i32 {
         anstream::println!("  root helper:        FAIL (missing or invalid installation)");
         errs += 1;
     }
+    let mut warnings = "1 warning (responsiveness unchecked)";
+    if snap.power_helper.binary_valid {
+        let lease = hold_lease(&snap.power_helper);
+        if lease.is_err() {
+            warnings = "2 warnings (responsiveness unchecked, see hold lease)";
+        }
+        let (Ok(row) | Err(row)) = lease;
+        anstream::println!("  hold lease:         {row}");
+    }
     anstream::println!("  responsiveness:     unchecked (read-only diagnostics; warning)");
     anstream::println!("  thermal:            {}", snap.thermal);
     anstream::println!("  battery:            {}", snap.battery);
@@ -412,9 +442,7 @@ fn render_power(snap: &StatusSnapshot, verbose: bool) -> i32 {
 
     anstream::println!();
     if errs == 0 {
-        anstream::println!(
-            "result: static power path checks passed with 1 warning (responsiveness unchecked)"
-        );
+        anstream::println!("result: static power path checks passed with {warnings}");
         return 0;
     }
     anstream::println!("result: {errs} power path check(s) failed");
@@ -559,6 +587,51 @@ fn render_assertion_rows(snap: &StatusSnapshot) {
                     marker
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hold_lease_is_the_running_helpers() {
+        let row = |secs, installed, started: Option<i64>| {
+            hold_lease(&HelperInspection {
+                binary_valid: true,
+                hold_lease_secs: secs,
+                binary_modified: Some(installed),
+                launchdaemon_valid: true,
+                launchd_loaded: true,
+                process_pid: started.map(|_| 848),
+                process_start: started,
+                ipc_permissions_valid: true,
+                responsiveness: "unchecked",
+            })
+        };
+        assert_eq!(row(Some(50), 100, Some(100)), Ok("ok (50s)".to_string()));
+        assert_eq!(row(Some(50), 100, Some(101)), Ok("ok (50s)".to_string()));
+        for (label, row, why) in [
+            (
+                "installed, not restarted",
+                row(Some(50), 100, Some(99)),
+                "older than the installed one",
+            ),
+            (
+                "not running",
+                row(Some(50), 100, None),
+                "no root helper is running",
+            ),
+            (
+                "the installed one is old",
+                row(None, 100, Some(101)),
+                "predates expiring holds",
+            ),
+        ] {
+            let warning = row.expect_err(label);
+            assert!(warning.contains(why), "{label}: {warning}");
+            assert!(warning.contains("run vigil setup"), "{label}: {warning}");
         }
     }
 }

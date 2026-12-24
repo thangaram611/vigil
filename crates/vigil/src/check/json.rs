@@ -1,4 +1,4 @@
-//! Version 2 status JSON. Fresh activity and cached policy are separate.
+//! Version 3 status JSON. Fresh activity and cached policy are separate.
 
 use std::fmt::Write as _;
 
@@ -7,7 +7,7 @@ use crate::power::assertions::Assertion;
 
 /// The schema version (decision Q2). Prepended as the new FIRST `--json` key with
 /// a trailing comma. Bump on any key add/remove/reorder.
-pub const STATUS_JSON_VERSION: u32 = 2;
+pub const STATUS_JSON_VERSION: u32 = 3;
 
 /// Escape dynamic strings, including every JSON control character.
 fn json_escape(s: &str) -> String {
@@ -276,6 +276,8 @@ mod tests {
             battery: "AC 90%".to_string(),
             power_helper: HelperInspection {
                 binary_valid: true,
+                hold_lease_secs: Some(60),
+                binary_modified: None,
                 launchdaemon_valid: true,
                 launchd_loaded: true,
                 process_pid: None,

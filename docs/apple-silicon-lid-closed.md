@@ -64,9 +64,16 @@ After the fixes, the same arms against the deployed daemon:
 
 The `Display is turned off` notification in `pmset -g log` is the discriminator for the lock: it is absent in the unfixed 2-minute run (reopened to the desktop) and present, to the second, in both fixed runs.
 
+The root helper's own expiry, measured on 2026-12-24 (same Mac, macOS 27.2.1, on battery, no external display). The daemon was paused with `SIGSTOP`, so it could neither renew the hold nor run its own follow-ups:
+
+| Arm | Lid closed | What happened | Verdict |
+| --- | --- | --- | --- |
+| expiry (daemon paused, lid closed after it) | 2 min | the helper wrote its log 44 s after the daemon's last tick, and macOS logged `Display is turned off` the same second; "Software Sleep" was entered 30 s later (`symptomsd timed out(30000 ms)` in the sleep acknowledgements) and held until the lid opened; no "Clamshell Sleep" | **the helper sleeps a closed Mac when a hold expires** |
+| expiry, lid open | — | `SleepDisabled` went back to 0 at 49 s; the Mac stayed awake; the hold was back 2 s after the daemon resumed | **an expiry with the lid open does not sleep the Mac** |
+
 Two consequences, both now handled by the daemon:
 
-- **Clamshell sleep is edge-triggered.** It fires when the lid closes. If sleep was disabled at that moment, re-enabling it later does nothing until the idle timer expires — and an agent's own `caffeinate -i` stops that timer too. So when Vigil releases with the lid closed, it runs `pmset sleepnow`. Without this the thermal and battery guards would release the hold and leave the Mac running in the bag.
+- **Clamshell sleep is edge-triggered.** It fires when the lid closes. If sleep was disabled at that moment, re-enabling it later does nothing until the idle timer expires — and an agent's own `caffeinate -i` stops that timer too. So when Vigil releases with the lid closed, it runs `pmset sleepnow`. Without this the thermal and battery guards would release the hold and leave the Mac running in the bag. The root helper does the same when it ends a hold that a dead or hung daemon stopped renewing.
 - **A held Mac does not lock when the lid closes.** macOS locks on sleep or display sleep, and a held, closed Mac does neither until the display-sleep timer (15 min here) expires. So when the lid closes under a hold, Vigil runs `pmset displaysleepnow`.
 
 Both apply only when `AppleClamshellCausesSleep` is true — with an external display attached, a closed lid is normal desk use and is left alone. The session-locked flag cannot verify the second fix: with the lid closed macOS raises the lock only when the display wakes, so the evidence is the paired observation above.

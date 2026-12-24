@@ -19,6 +19,7 @@
 
 use std::os::fd::{AsFd, OwnedFd};
 
+use nix::NixPath;
 use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::{FileStat, Mode, fstat};
 
@@ -73,6 +74,10 @@ impl Action {
     }
 }
 
+/// The longest request id. The names made from one (`.resp.<id>.<pid>`) must fit
+/// in the 255 bytes a file name can have.
+const MAX_ID_LEN: usize = 200;
+
 /// Strip the `req.` prefix and validate the request id charset.
 ///
 /// The id charset `^[A-Za-z0-9_.-]+$` is the ONLY traversal guard for the
@@ -81,7 +86,7 @@ impl Action {
 /// success, `None` on any violation.
 pub fn id_from_base(base: &str) -> Option<String> {
     let id = base.strip_prefix("req.")?;
-    if id.is_empty() {
+    if id.is_empty() || id.len() > MAX_ID_LEN {
         return None;
     }
     // Reject `.` and `..` — they pass the charset but are traversal/aliasing.
@@ -236,16 +241,20 @@ pub fn fstat_fd<Fd: AsFd>(fd: Fd) -> nix::Result<FileStat> {
     fstat(fd)
 }
 
-/// Open `name` RELATIVE to `dirfd` with `O_NOFOLLOW|O_RDONLY|O_CLOEXEC`.
+/// Open `name` RELATIVE to `dirfd` with
+/// `O_NOFOLLOW|O_NONBLOCK|O_RDONLY|O_CLOEXEC`.
 ///
 /// A symlink AT the final component fails open(2) with `ELOOP` — that is the
 /// symlink rejection. The caller then `fstat`s the returned fd and checks
 /// [`file_stat_ok`]. The body is read from the SAME fd (closing TOCTOU).
+///
+/// `O_NONBLOCK` is for a FIFO: opening one waits for a writer, and a helper that
+/// waits serves nobody and ends no hold. It changes nothing for a regular file.
 pub fn open_nofollow_regular<Fd: AsFd>(dirfd: Fd, name: &str) -> nix::Result<OwnedFd> {
     openat(
         dirfd,
         name,
-        OFlag::O_NOFOLLOW | OFlag::O_RDONLY | OFlag::O_CLOEXEC,
+        OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_RDONLY | OFlag::O_CLOEXEC,
         Mode::empty(),
     )
 }
@@ -263,8 +272,11 @@ pub fn open_nofollow_dir(path: &str) -> nix::Result<OwnedFd> {
 
 /// Open `name` RELATIVE to `dirfd` as a directory with the same flags as
 /// [`open_nofollow_dir`]. Used for the processing dir (a fixed subdir of the
-/// validated state dir).
-pub fn open_nofollow_dir_at<Fd: AsFd>(dirfd: Fd, name: &str) -> nix::Result<OwnedFd> {
+/// validated state dir) and for a directory claimed into it.
+pub fn open_nofollow_dir_at<Fd: AsFd, P: ?Sized + NixPath>(
+    dirfd: Fd,
+    name: &P,
+) -> nix::Result<OwnedFd> {
     openat(
         dirfd,
         name,
@@ -285,6 +297,9 @@ mod tests {
         assert_eq!(id_from_base("foo.abc"), None);
         // empty id
         assert_eq!(id_from_base("req."), None);
+        // too long to make a response name from
+        assert!(id_from_base(&format!("req.{}", "x".repeat(200))).is_some());
+        assert_eq!(id_from_base(&format!("req.{}", "x".repeat(201))), None);
         // traversal: `.` and `..`
         assert_eq!(id_from_base("req.."), None); // id == "."
         assert_eq!(id_from_base("req..."), None); // id == ".."

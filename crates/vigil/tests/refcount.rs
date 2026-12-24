@@ -1,14 +1,12 @@
 //! Cargo port of `tests/refcount_activity_test.sh` (count/list) + the
-//! `tests/parser_test.sh` field() cases + pidfile body byte-shape + the
-//! `gc_decision` unit table. count/list parse ONLY the filename, so the tests
-//! seed EMPTY-body `*.pid` files (matching the bash tests).
+//! `tests/parser_test.sh` field() cases + pidfile body byte-shape. count/list
+//! parse ONLY the filename, so the tests seed EMPTY-body `*.pid` files (matching
+//! the bash tests).
 
 use std::fs::File;
 use std::path::Path;
 
-use vigil::refcount::{
-    GcDecision, count, count_total, field, gc_decision, list, pidfile_body, wrapper_pidfile_body,
-};
+use vigil::refcount::{count, count_total, field, list, pidfile_body, wrapper_pidfile_body};
 
 /// Create an empty-body `<name>.pid` file under `dir`.
 fn make_pidfile(dir: &Path, name: &str) {
@@ -221,69 +219,4 @@ fn wrapper_body_byte_shape() {
         wrapper_pidfile_body(1, "a\"b", 5),
         "{\"pid\":1,\"comm\":\"wrapper\",\"start_ts\":5,\"cmd\":\"ab\"}\n"
     );
-}
-
-// ── gc_decision unit table ──────────────────────────────────────────────────
-
-#[test]
-fn gc_decision_table() {
-    // Pure (name, age, alive, on_disk_start, live_start, cpu) -> GcDecision over the
-    // constant (stale_age=30, stale_cpu=0.5) thresholds. Priority is
-    // dead > pid-reuse > idle; the wrapper is carved out of the idle drop. Each
-    // former assertion (incl. the dead-beats-reuse and reuse-beats-idle ordering
-    // cases) is one labeled row.
-    const STALE_AGE: u32 = 30;
-    const STALE_CPU: f64 = 0.5;
-    use GcDecision::*;
-    #[rustfmt::skip]
-    #[allow(clippy::type_complexity)]
-    let cases: &[(&str, &str, i64, bool, Option<i64>, Option<i64>, Option<f64>, GcDecision)] = &[
-        ("dead drops agent",        "cli-claude",    0, false, Some(1), Some(1), Some(0.9), DropDead),
-        ("dead drops wrapper",      "wrapper",       0, false, Some(1), Some(1), Some(0.9), DropDead),
-        ("reuse drops agent",       "cli-claude",    0, true,  Some(1), Some(2), Some(0.9), DropPidReuse),
-        ("reuse drops wrapper",     "wrapper",       0, true,  Some(1), Some(2), Some(0.0), DropPidReuse),
-        ("wrapper carved from idle","wrapper",    9999, true,  Some(1), Some(1), Some(0.0), Keep),
-        ("idle agent dropped",      "cli-claude", 9999, true,  Some(1), Some(1), Some(0.0), DropIdle),
-        ("busy agent kept",         "cli-claude", 9999, true,  Some(1), Some(1), Some(0.9), Keep),
-        ("dead beats reuse",        "cli-claude", 9999, false, Some(1), Some(2), Some(0.0), DropDead),
-        ("reuse beats idle",        "cli-claude", 9999, true,  Some(1), Some(2), Some(0.0), DropPidReuse),
-    ];
-    for (label, name, age, alive, on_disk, live, cpu, want) in cases {
-        assert_eq!(
-            gc_decision(
-                name, *age, *alive, *on_disk, *live, *cpu, STALE_AGE, STALE_CPU
-            ),
-            *want,
-            "{label}"
-        );
-    }
-}
-
-#[test]
-fn gc_decision_probe_gap_keeps() {
-    // The live-probe gap: kill(pid,0) says alive, but sysinfo did NOT see the
-    // process this tick, so `live_start` and `cpu` (both derived from the same
-    // `proc_.map(...)`) come back None TOGETHER. gc_decision must fall through to
-    // Keep — neither the reuse branch (needs both start_ts Some) nor the idle
-    // branch (needs cpu Some) can fire on a missing probe, even for an aged agent.
-    const STALE_AGE: u32 = 30;
-    const STALE_CPU: f64 = 0.5;
-    use GcDecision::*;
-    #[rustfmt::skip]
-    #[allow(clippy::type_complexity)]
-    let cases: &[(&str, &str, i64, bool, Option<i64>, Option<i64>, Option<f64>, GcDecision)] = &[
-        // cpu None alone short-circuits the idle branch even with a matching start.
-        ("none-cpu keeps aged agent",         "cli-claude", 9999, true, Some(1), Some(1), None, Keep),
-        // Whole probe gap: live_start AND cpu None -> reuse skipped, idle skipped.
-        ("none-live+none-cpu keeps agent",    "cli-claude", 9999, true, Some(1), None,    None, Keep),
-    ];
-    for (label, name, age, alive, on_disk, live, cpu, want) in cases {
-        assert_eq!(
-            gc_decision(
-                name, *age, *alive, *on_disk, *live, *cpu, STALE_AGE, STALE_CPU
-            ),
-            *want,
-            "{label}"
-        );
-    }
 }

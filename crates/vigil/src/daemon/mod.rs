@@ -2,8 +2,7 @@
 //! plist as `vigil daemon` (the hidden subcommand).
 //!
 //! Owns ONE long-lived [`ProcScanner`] (the single `sysinfo::System` for
-//! detect/start-time) plus a SECOND bare `sysinfo::System` for the gc cpu probe
-//! (Q9: two Systems, simplest correct). Power hold/release goes through the
+//! detect/start-time). Power hold/release goes through the
 //! [`PowerController`](crate::power::platform::PowerController) facade, which
 //! delegates to the macOS `pmset` + `caffeinate` state machine.
 //!
@@ -173,14 +172,38 @@ const SLICE: Duration = Duration::from_millis(100);
 /// clock, never by counting sleeps: a sleep may end late, and when the daemon
 /// ran at background priority fifty of them made a 5 s wait last 8 s on a quiet
 /// Mac and 27 s on a busy one (measured 2026-12-23).
-fn wait(tick: Duration, mut interrupted: impl FnMut() -> bool, mut sleep: impl FnMut(Duration)) {
-    let until = Instant::now() + tick;
+///
+/// `renew` is called with the time before every sleep. A tick may be longer than
+/// the lease (`VIGIL_TICK_SECS` has no upper bound), so renewing once a tick
+/// would not do.
+fn wait(
+    tick: Duration,
+    now: impl Fn() -> Instant,
+    mut interrupted: impl FnMut() -> bool,
+    mut renew: impl FnMut(Instant),
+    mut sleep: impl FnMut(Duration),
+) {
+    let until = now() + tick;
     loop {
-        let left = until.saturating_duration_since(Instant::now());
+        let at = now();
+        let left = until.saturating_duration_since(at);
         if left.is_zero() || interrupted() {
             return;
         }
+        renew(at);
         sleep(left.min(SLICE));
+    }
+}
+
+/// Keep the helper's lease on an engaged hold running. Only the loop that runs
+/// the guards may call this: a renewal says that the guards are alive.
+///
+/// A failure leaves the hold as it is. The helper may only be slow, and with the
+/// lid closed a hold taken for lost is followed by `sleepnow`. If renewals keep
+/// failing the helper lets go, and [`act`] finds the hold gone.
+fn renew(power: &mut dyn PowerController, engaged: bool, now: Instant) {
+    if engaged && let Err(e) = power.renew(now) {
+        tracing::warn!("hold renewal failed: {e}");
     }
 }
 
@@ -221,6 +244,38 @@ pub struct Daemon {
 }
 
 impl Daemon {
+    fn new(
+        cfg: VigilConfig,
+        power: Box<dyn PowerController>,
+        lock: DaemonLock,
+        identity: refresh::DaemonIdentity,
+        shutdown: Arc<AtomicBool>,
+        wakeup: Arc<AtomicBool>,
+    ) -> Self {
+        Daemon {
+            scanner: ProcScanner::new(),
+            activity_collector: ActivityCollector::default(),
+            last_records: Vec::new(),
+            grace: grace::Grace::default(),
+            started: Instant::now(),
+            identity,
+            evaluation_sequence: 0,
+            refresh_token: None,
+            wakeup,
+            last_ps_text: String::new(),
+            power,
+            lid: Box::new(MacLid),
+            engaged: false,
+            cooldown_until: 0,
+            mode: Mode::Auto,
+            held_closed: false,
+            changed_at: None,
+            lock,
+            shutdown,
+            cfg,
+        }
+    }
+
     /// Detect agents + write/refresh a pidfile per match (§2.1.3 step 1). Writes
     /// `start_ts` = the pid's sysinfo `start_time()` so the gc pid-reuse branch
     /// compares like-with-like.
@@ -449,9 +504,17 @@ impl Daemon {
         // 4. if baseline exists → recover_startup, judged against the demand.
         self.mode = mode::read(Path::new(&self.cfg.mode_file));
         if Path::new(&self.cfg.baseline_file).exists() {
-            self.engaged =
-                self.power
-                    .recover_startup(self.mode.demand(startup_count), can_hold, now);
+            self.recover_hold(self.mode.demand(startup_count), can_hold, now);
+        }
+    }
+
+    /// Keep or release the hold the last daemon left. If it is released here, no
+    /// tick sees it end, so the closed-lid follow-up is due now.
+    fn recover_hold(&mut self, demand: u32, can_hold: bool, now: i64) {
+        let was_held = self.power.observable_engaged();
+        self.engaged = self.power.recover_startup(demand, can_hold, now);
+        if was_held && !self.engaged && !self.power.observable_engaged() {
+            lid::follow_up(self.lid.as_ref(), true, false, false);
         }
     }
 
@@ -464,21 +527,28 @@ impl Daemon {
             self.mode.as_str(),
             self.cfg.lock_file,
         );
-        let tick_secs = self.cfg.tick_secs.max(1);
         loop {
             // Signal flag checked at the loop TOP (§2.1.7).
             if self.shutdown.load(Ordering::SeqCst) {
                 self.cleanup_and_exit();
             }
             self.tick();
-            // A signal ends the wait: INT/TERM to shut down, USR1 to tick now.
-            let (shutdown, wakeup) = (&self.shutdown, &self.wakeup);
-            wait(
-                Duration::from_secs(tick_secs.into()),
-                || shutdown.load(Ordering::SeqCst) || wakeup.swap(false, Ordering::SeqCst),
-                std::thread::sleep,
-            );
+            self.wait_for_next_tick(Instant::now, std::thread::sleep);
         }
+    }
+
+    /// Sit out the time between two ticks, and keep the hold meanwhile. A signal
+    /// ends the wait: INT/TERM to shut down, USR1 to tick now.
+    fn wait_for_next_tick(&mut self, now: impl Fn() -> Instant, sleep: impl FnMut(Duration)) {
+        let (shutdown, wakeup) = (&self.shutdown, &self.wakeup);
+        let (power, engaged) = (self.power.as_mut(), self.engaged);
+        wait(
+            Duration::from_secs(self.cfg.tick_secs.max(1).into()),
+            now,
+            || shutdown.load(Ordering::SeqCst) || wakeup.swap(false, Ordering::SeqCst),
+            |now| renew(power, engaged, now),
+            sleep,
+        );
     }
 
     /// Clean shutdown on the MAIN thread (§2.1.7): full_release if engaged, rm
@@ -574,28 +644,8 @@ pub fn run() -> ! {
         tracing::error!("daemon process identity unavailable");
         std::process::exit(1)
     });
-    let mut daemon = Daemon {
-        scanner: ProcScanner::new(),
-        activity_collector: ActivityCollector::default(),
-        last_records: Vec::new(),
-        grace: grace::Grace::default(),
-        started: Instant::now(),
-        identity: refresh::DaemonIdentity { pid: my_pid, start },
-        evaluation_sequence: 0,
-        refresh_token: None,
-        wakeup,
-        last_ps_text: String::new(),
-        power,
-        lid: Box::new(MacLid),
-        engaged: false,
-        cooldown_until: 0,
-        mode: Mode::Auto,
-        held_closed: false,
-        changed_at: None,
-        lock,
-        shutdown,
-        cfg,
-    };
+    let identity = refresh::DaemonIdentity { pid: my_pid, start };
+    let mut daemon = Daemon::new(cfg, power, lock, identity, shutdown, wakeup);
 
     // ── crash recovery before the loop ──
     daemon.recover();

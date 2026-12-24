@@ -91,12 +91,6 @@ fn default_lock_combo() -> String {
 fn default_tick_secs() -> u32 {
     5
 }
-fn default_stale_age_secs() -> u32 {
-    30
-}
-fn default_stale_cpu_pct() -> f64 {
-    0.5
-}
 fn default_thermal_cooldown_secs() -> u32 {
     60
 }
@@ -162,12 +156,6 @@ pub struct RawConfig {
     // ---- tunables -----------------------------------------------------------
     #[serde(default = "default_tick_secs")]
     pub tick_secs: u32,
-
-    #[serde(default = "default_stale_age_secs")]
-    pub stale_age_secs: u32,
-
-    #[serde(default = "default_stale_cpu_pct")]
-    pub stale_cpu_pct: f64,
 
     #[serde(default = "default_thermal_cooldown_secs")]
     pub thermal_cooldown_secs: u32,
@@ -238,8 +226,6 @@ impl Default for RawConfig {
             power_log_file: None,
             power_helper_timeout_secs: default_power_helper_timeout_secs(),
             tick_secs: default_tick_secs(),
-            stale_age_secs: default_stale_age_secs(),
-            stale_cpu_pct: default_stale_cpu_pct(),
             thermal_cooldown_secs: default_thermal_cooldown_secs(),
             battery_floor_pct: default_battery_floor_pct(),
             start_wait_secs: default_start_wait_secs(),
@@ -303,8 +289,6 @@ pub struct VigilConfig {
 
     // ---- tunables -----------------------------------------------------------
     pub tick_secs: u32,
-    pub stale_age_secs: u32,
-    pub stale_cpu_pct: f64,
     pub thermal_cooldown_secs: u32,
     pub battery_floor_pct: u32,
     pub start_wait_secs: u32,
@@ -538,8 +522,6 @@ fn derive_paths(raw: RawConfig) -> VigilConfig {
         power_helper_timeout_secs: raw.power_helper_timeout_secs,
         newsyslog_file: NEWSYSLOG_FILE.to_string(),
         tick_secs: raw.tick_secs,
-        stale_age_secs: raw.stale_age_secs,
-        stale_cpu_pct: raw.stale_cpu_pct,
         thermal_cooldown_secs: raw.thermal_cooldown_secs,
         battery_floor_pct: raw.battery_floor_pct,
         start_wait_secs: raw.start_wait_secs,
@@ -855,14 +837,6 @@ impl VigilConfig {
         m.insert("VIGIL_ROOT_BIN_DIR".into(), self.root_bin_dir.clone());
         m.insert("VIGIL_ROOT_DIR".into(), self.root_dir.clone());
         m.insert("VIGIL_ROOT_HELPER".into(), self.root_helper.clone());
-        m.insert(
-            "VIGIL_STALE_AGE_SECS".into(),
-            self.stale_age_secs.to_string(),
-        );
-        m.insert(
-            "VIGIL_STALE_CPU_PCT".into(),
-            format!("{}", self.stale_cpu_pct),
-        );
         m.insert(
             "VIGIL_START_WAIT_SECS".into(),
             self.start_wait_secs.to_string(),
@@ -1489,8 +1463,6 @@ mod tests {
             "VIGIL_ROOT_BIN_DIR",
             "VIGIL_ROOT_DIR",
             "VIGIL_ROOT_HELPER",
-            "VIGIL_STALE_AGE_SECS",
-            "VIGIL_STALE_CPU_PCT",
             "VIGIL_START_WAIT_SECS",
             "VIGIL_STATE_DIR",
             "VIGIL_THERMAL_COOLDOWN_SECS",
@@ -1508,6 +1480,25 @@ mod tests {
                 .contains_key("VIGIL_THERMAL_CPU_LIMIT_FLOOR"),
             "floor key must be omitted when None"
         );
+    }
+
+    /// Settings that are gone must not stop an old config file from loading.
+    #[test]
+    fn a_config_that_still_sets_removed_settings_loads() {
+        let (_g, _tmp, conf) = fixture();
+        std::fs::write(
+            &conf,
+            "stale_age_secs = 45\nstale_cpu_pct = 1.5\nidle_after_sec = 77\n",
+        )
+        .unwrap();
+        unsafe { std::env::remove_var("VIGIL_IDLE_AFTER_SEC") };
+        unsafe { std::env::set_var("VIGIL_STALE_AGE_SECS", "45") };
+        let cfg = load(conf.to_str().unwrap(), None);
+        unsafe { std::env::remove_var("VIGIL_STALE_AGE_SECS") };
+        let cfg = cfg.expect("load");
+        assert_eq!(cfg.idle_after_sec, 77, "the rest of the file counts");
+        let shown = cfg.to_kv_map();
+        assert!(!shown.keys().any(|key| key.contains("STALE")), "{shown:?}");
     }
 
     // ── load() on a non-existent conf path → all defaults ─────────────────────
@@ -1529,7 +1520,6 @@ mod tests {
             "VIGIL_TICK_SECS",
             "VIGIL_LOCK_COMBO",
             "VIGIL_LOCK_MAX_SECS",
-            "VIGIL_STALE_AGE_SECS",
             "VIGIL_BATTERY_FLOOR_PCT",
             "VIGIL_START_WAIT_SECS",
             "VIGIL_INSTALL_DIR",
@@ -1545,7 +1535,6 @@ mod tests {
         // Scalar defaults (from the default_* helpers above).
         assert_eq!(cfg.idle_after_sec, 300, "default_idle_after_sec");
         assert_eq!(cfg.tick_secs, 5, "default_tick_secs");
-        assert_eq!(cfg.stale_age_secs, 30, "default_stale_age_secs");
         assert_eq!(cfg.battery_floor_pct, 20, "default_battery_floor_pct");
         assert_eq!(cfg.start_wait_secs, 6, "default_start_wait_secs");
         assert_eq!(cfg.lock_max_secs, 28800, "default_lock_max_secs");

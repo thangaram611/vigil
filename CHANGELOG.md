@@ -64,7 +64,42 @@ lives in `git log`; scope lives in [`ROADMAP.md`](./ROADMAP.md).
   "booted out"; a daemon slower than that to exit (it releases the hold first)
   was then found "already loaded" by `reload`, which started nothing and left
   Vigil stopped. The wait now lasts as long as launchd lets the daemon live.
+- **A hold expires.** The root helper kept the Mac awake until it was told to
+  stop, so a daemon that hung took its thermal and battery guards with it and
+  left the Mac awake for good, while the menu said it "sleeps on its usual
+  schedule". A release that failed was never tried again either. The daemon now
+  renews the hold every 15 s from the loop that runs the guards, and the helper
+  ends one not renewed for 50 s; with the lid closed it also puts the Mac to
+  sleep. `vigil setup` installs the new helper (`reload` does not), and
+  `vigil doctor` warns until that helper is the one running. A daemon that
+  finds its hold gone engages again and logs it.
+- A FIFO in the root helper's request directory is rejected like any other
+  request that is not a file. Opening it blocked the helper for good, with the
+  hold on.
+- The root helper marks a hold before it sets it. One that died in between left
+  the Mac awake with nothing to end it, and the next engage saved that as the
+  state to go back to.
 - A helper release that fails is logged. It was ignored without a word.
+- **`vigil uninstall` does not leave the Mac awake.** It printed "released if
+  active" whatever happened and removed the helper, the only thing that could
+  still end a hold. It now stops the helper, looks, turns sleep back on itself
+  if the hold is known to be Vigil's, and says what it found. If the helper
+  cannot be stopped (no admin password), it stops there and says so, rather
+  than delete the files of a helper that is still running.
+- A hold released while the daemon starts puts a closed Mac to sleep, like any
+  other release. It stayed awake.
+- A directory in the root helper's request directory is removed with what is in
+  it, after requests and the lease, and at most 1000 entries a pass. It was
+  rejected and then kept in the root-owned `processing` folder for good. Immutable
+  files, mounted volumes and someone else's directories that are not empty still
+  stay. A FIFO named `refresh.request` no longer hangs the daemon.
+- The root helper's log is rotated like the daemon's (`vigil setup` installs the
+  rule), and a rejected request directory is logged once, not every second.
+- The settings `stale_age_secs` and `stale_cpu_pct` are gone: nothing read them
+  any more. A config file that sets them still loads.
+- Status JSON is version 3: `power_helper` gains `hold_lease_secs` and
+  `binary_modified`, and its `process_pid` and `process_start` are filled in.
+  They were always null, because a user cannot read a root process's arguments.
 - The mode's check mark follows its text. The native check made macOS reserve
   a column down the left of the whole menu.
 - The tick gains `changed_at`, `on_battery`, `battery_pct` and `sessions`.

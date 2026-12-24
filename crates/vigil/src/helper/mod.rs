@@ -2,7 +2,7 @@
 //!
 //! This module owns ALL helper logic; the `[[bin]] vigil-root-helper`'s `main()`
 //! is a thin shell over [`parse_args`] / [`require_root`] / [`serve`] /
-//! [`process_once`]. Putting the logic here makes every decision
+//! [`process_once_with_seams`]. Putting the logic here makes every decision
 //! cfg(test)-unit-testable without root or real pmset.
 //!
 //! ## §3.3 hardening (the crux — see [`validate`])
@@ -17,11 +17,11 @@
 //!   bug cannot escape the dir.
 //! - Liveness: on ANY rejection the moved request file is removed AND (when the
 //!   id is charset-valid) an error response is written atomically — a rejection
-//!   never becomes a client timeout, and the queue never accumulates poison
-//!   files.
+//!   never becomes a client timeout, and leaves nothing in the queue that the
+//!   helper can move.
 //!
 //! ## Test seams are COMPILE-TIME only
-//! The non-root bypass and the pmset/SleepDisabled fakes are behind
+//! The non-root bypass and the pmset/SleepDisabled/lid fakes are behind
 //! `cfg(any(test, feature = "helper-test-seam"))`. The shipped binary (no
 //! feature) refuses non-root EVEN with `VIGIL_ROOT_HELPER_TESTING=1` in its env
 //! (the red-team test proves this). `--allowed-uid` / `--allowed-user` are baked
@@ -29,14 +29,19 @@
 
 pub mod validate;
 
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use nix::fcntl::{OFlag, openat, renameat};
-use nix::sys::stat::{Mode, fstat};
+use nix::errno::Errno;
+use nix::fcntl::{AtFlags, OFlag, openat, renameat};
+use nix::sys::stat::{FileStat, Mode, fstat, fstatat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 
+use crate::power::lid::Lid;
 use crate::power::pmset::{PmsetDisableSleep, SleepReader};
 use validate::{
     Action, Reason, dir_stat_ok, file_stat_ok, id_from_base, open_nofollow_dir,
@@ -55,6 +60,10 @@ const PROCESSING_DIR: &str = "processing";
 /// classifies as `extra_content` — so the cap changes NO accept/reject outcome,
 /// it only makes the read total and cheap (bash reads at most two lines too).
 const MAX_REQUEST_BYTES: usize = 64;
+
+/// How long a hold outlives the last accepted `engage`. A constant on purpose:
+/// argv, the environment and requests have no say in it.
+pub const HOLD_LEASE: Duration = Duration::from_secs(50);
 
 /// Helper configuration parsed from argv. `allowed_uid`/`allowed_user` are baked
 /// at install time and NEVER influenced by request content.
@@ -79,6 +88,8 @@ pub enum ArgError {
     InvalidUid(String),
     Unknown(String),
     Help,
+    /// `--hold-lease-secs`: print [`HOLD_LEASE`] and exit.
+    HoldLeaseSecs,
 }
 
 impl std::fmt::Display for ArgError {
@@ -88,6 +99,7 @@ impl std::fmt::Display for ArgError {
             ArgError::InvalidUid(v) => write!(f, "missing/invalid --allowed-uid: {v}"),
             ArgError::Unknown(a) => write!(f, "unknown argument: {a}"),
             ArgError::Help => write!(f, "help requested"),
+            ArgError::HoldLeaseSecs => write!(f, "hold lease requested"),
         }
     }
 }
@@ -123,6 +135,7 @@ where
                 poll_secs = it.next().and_then(|v| v.parse().ok()).unwrap_or(1);
             }
             "--help" | "-h" => return Err(ArgError::Help),
+            "--hold-lease-secs" => return Err(ArgError::HoldLeaseSecs),
             other => return Err(ArgError::Unknown(other.to_string())),
         }
     }
@@ -400,29 +413,49 @@ fn capture_baseline_for_engage<S: SleepReader>(cfg: &HelperConfig, sleep: &S) {
 
 // ── action handlers ────────────────────────────────────────────────────────────
 
-/// engage: capture-baseline-for-engage → pmset disablesleep 1 → mark engaged.
-/// On pmset failure: Err (the caller emits `pmset_engage_failed`), engaged NOT
-/// marked.
+/// engage: capture-baseline-for-engage → mark engaged → pmset disablesleep 1.
+/// The mark comes before the hold: a helper that died with the hold set and not
+/// marked would leave one that neither a release nor the lease can end, and the
+/// next engage would take its 1 for the baseline. On failure: Err (the caller
+/// emits `pmset_engage_failed`), and a mark this call made is removed. `Ok(false)`
+/// is a renewal that found the hold intact and did nothing.
 fn action_engage<P: PmsetDisableSleep, S: SleepReader>(
     cfg: &HelperConfig,
     pmset: &P,
     sleep: &S,
-) -> Result<(), &'static str> {
+) -> Result<bool, &'static str> {
+    let was_engaged = is_engaged(cfg);
+    if was_engaged && read_sleepdisabled(sleep) == 1 {
+        return Ok(false);
+    }
     capture_baseline_for_engage(cfg, sleep);
-    pmset.set(1).map_err(|_| "pmset_engage_failed")?;
-    mark_engaged(cfg).map_err(|_| "pmset_engage_failed")?;
-    Ok(())
+    if mark_engaged(cfg).is_err() || pmset.set(1).is_err() {
+        if !was_engaged {
+            mark_released(cfg);
+        }
+        return Err("pmset_engage_failed");
+    }
+    Ok(true)
 }
 
 /// release: if NOT engaged → no-op (do not clobber externally-set SleepDisabled).
-/// If engaged → target = baseline (corrupt/missing => 0, FAIL-SAFE) → pmset
-/// disablesleep <target> → mark released (KEEP baseline file). On pmset failure:
-/// Err (`pmset_release_failed`), KEEP engaged for retry.
+/// If engaged → [`restore_baseline`].
 fn action_release<P: PmsetDisableSleep>(cfg: &HelperConfig, pmset: &P) -> Result<(), &'static str> {
     if !is_engaged(cfg) {
         // idle release: no pmset transition, must NOT clobber SleepDisabled.
         return Ok(());
     }
+    restore_baseline(cfg, pmset).map(|_| ())
+}
+
+/// End the hold: target = baseline (corrupt/missing => 0, FAIL-SAFE) → pmset
+/// disablesleep <target> → mark released (KEEP baseline file). Returns the
+/// target. On pmset failure: Err (`pmset_release_failed`), KEEP engaged for
+/// retry.
+fn restore_baseline<P: PmsetDisableSleep>(
+    cfg: &HelperConfig,
+    pmset: &P,
+) -> Result<u8, &'static str> {
     let target: u8 = match current_baseline(cfg).as_str() {
         "0" => 0,
         "1" => 1,
@@ -430,7 +463,53 @@ fn action_release<P: PmsetDisableSleep>(cfg: &HelperConfig, pmset: &P) -> Result
     };
     pmset.set(target).map_err(|_| "pmset_release_failed")?;
     mark_released(cfg);
-    Ok(())
+    Ok(target)
+}
+
+/// End a hold nobody has renewed for [`HOLD_LEASE`]: the daemon that wanted it
+/// is gone or hung, and its thermal and battery guards with it.
+///
+/// `renewed_at` is `None` until this process has seen a hold, so one left by an
+/// earlier process (a crash, a reboot) gets a full lease. The clock is
+/// [`Instant`], which macOS stops while the Mac sleeps (`CLOCK_UPTIME_RAW`): a
+/// sleep does not use up the lease of a daemon that slept too.
+fn expire_hold<P: PmsetDisableSleep>(
+    cfg: &HelperConfig,
+    pmset: &P,
+    lid: &dyn Lid,
+    renewed_at: &mut Option<Instant>,
+    now: Instant,
+) {
+    if !is_engaged(cfg) {
+        return;
+    }
+    let renewed = *renewed_at.get_or_insert(now);
+    if now.duration_since(renewed) < HOLD_LEASE {
+        return;
+    }
+    // If pmset fails, the next try is a lease away, not on the next poll.
+    *renewed_at = Some(now);
+    let lease = HOLD_LEASE.as_secs();
+    let target = match restore_baseline(cfg, pmset) {
+        Ok(target) => target,
+        Err(e) => {
+            let msg = format!("hold expired, no engage for {lease}s: {e}, next try in {lease}s");
+            return helper_log(cfg, "WARN", &msg);
+        }
+    };
+    // Closing the lid under the hold did not sleep the Mac, and ending the hold
+    // does not either (see `power::lid`).
+    let sleep_now = target == 0 && lid.closed();
+    let then = if sleep_now {
+        ", lid closed: sleeping now"
+    } else {
+        ""
+    };
+    let msg = format!("hold expired, no engage for {lease}s: disablesleep {target}{then}");
+    helper_log(cfg, "WARN", &msg);
+    if sleep_now && !lid.sleep_now() {
+        helper_log(cfg, "WARN", "pmset sleepnow failed");
+    }
 }
 
 // ── response write (openat/renameat relative to validated response-dir fd) ─────
@@ -439,17 +518,15 @@ fn action_release<P: PmsetDisableSleep>(cfg: &HelperConfig, pmset: &P) -> Result
 /// `O_WRONLY|O_CREAT|O_EXCL`, `fchmod 0644`, writes the five `key=value` lines,
 /// then `renameat(response_fd, tmp, response_fd, resp.<id>)` so an id-charset bug
 /// cannot escape the dir.
-#[allow(clippy::too_many_arguments)]
-fn write_response<S: SleepReader>(
+fn write_response(
     response_fd: &OwnedFd,
     cfg: &HelperConfig,
-    sleep: &S,
+    current: &str,
     id: &str,
     status: &str,
     action: &str,
     message: &str,
 ) -> std::io::Result<()> {
-    let current = read_sleepdisabled(sleep);
     let baseline = current_baseline(cfg);
     let body = format!(
         "status={status}\naction={action}\nbaseline={baseline}\ncurrent={current}\nmessage={message}\n"
@@ -527,7 +604,7 @@ fn read_all_from_fd(fd: &OwnedFd) -> std::io::Result<Vec<u8>> {
 ///    dir (claims it; an attacker can no longer swap it).
 /// 3. `O_NOFOLLOW`-open the MOVED file, fstat the fd ([`file_stat_ok`]).
 /// 4. read the whole body from the SAME fd; single-action-line parse.
-/// 5. dispatch engage/release/status.
+/// 5. dispatch engage/release/status. An accepted engage renews the lease.
 /// 6. write the response; ALWAYS remove the moved file.
 ///
 /// On ANY rejection (steps 3–5) the moved file is removed AND an error response
@@ -539,12 +616,17 @@ fn process_request<P: PmsetDisableSleep, S: SleepReader>(
     request_dir_fd: &OwnedFd,
     pmset: &P,
     sleep: &S,
+    renewed_at: &mut Option<Instant>,
+    now: Instant,
     base: &str,
 ) {
     // Step 1: id charset guard. Bad filename => remove from the request dir and
-    // bail (no valid id to name a response).
+    // bail (no valid id to name a response). A directory goes to the processing
+    // dir, for the cleanup.
     let Some(id) = id_from_base(base) else {
-        let _ = unlinkat(request_dir_fd, base, UnlinkatFlags::NoRemoveDir);
+        if !remove_entry(request_dir_fd, base.as_ref()) {
+            move_up(dirs, cfg, request_dir_fd, base.as_ref());
+        }
         helper_log(
             cfg,
             "WARN",
@@ -568,20 +650,18 @@ fn process_request<P: PmsetDisableSleep, S: SleepReader>(
     }
 
     // Helper closure to finalize a rejection: remove the moved file + write an
-    // error response. `action_word` is the `action=` token written into the
+    // error response. A directory that is not empty is left to the cleanup.
+    // `action_word` is the `action=` token written into the
     // response — mirrors bash `helper_reject_processed`: `unknown` for the
     // file-validation rejections (invalid_request_file/bad_filename), and the
-    // attempted/valid action word for the content rejections.
+    // attempted/valid action word for the content rejections. `current` stays
+    // unread: that starts a process, 0.2 s on a busy Mac, for every rejection.
     let reject = |reason: Reason, action_word: &str| {
-        let _ = unlinkat(
-            &dirs.processing_fd,
-            moved_name.as_str(),
-            UnlinkatFlags::NoRemoveDir,
-        );
+        remove_entry(&dirs.processing_fd, moved_name.as_ref());
         let _ = write_response(
             &dirs.response_fd,
             cfg,
-            sleep,
+            "unknown",
             &id,
             "error",
             action_word,
@@ -624,9 +704,14 @@ fn process_request<P: PmsetDisableSleep, S: SleepReader>(
     };
 
     // Step 5: dispatch. The action is now trusted (validated id + fd + content).
+    let mut renewal_only = false;
     let (status, message): (&str, &str) = match action {
         Action::Engage => match action_engage(cfg, pmset, sleep) {
-            Ok(()) => ("ok", "ok"),
+            Ok(changed) => {
+                *renewed_at = Some(now);
+                renewal_only = !changed;
+                ("ok", "ok")
+            }
             Err(m) => ("error", m),
         },
         Action::Release => match action_release(cfg, pmset) {
@@ -640,7 +725,7 @@ fn process_request<P: PmsetDisableSleep, S: SleepReader>(
     let _ = write_response(
         &dirs.response_fd,
         cfg,
-        sleep,
+        &read_sleepdisabled(sleep).to_string(),
         &id,
         status,
         action.as_str(),
@@ -651,6 +736,10 @@ fn process_request<P: PmsetDisableSleep, S: SleepReader>(
         moved_name.as_str(),
         UnlinkatFlags::NoRemoveDir,
     );
+    // One comes every 15 s for as long as the Mac is held.
+    if renewal_only {
+        return;
+    }
     let action_str = action.as_str();
     helper_log(
         cfg,
@@ -697,7 +786,12 @@ const STALE_RESPONSE_SECS: u64 = 300;
 /// unlinks via `unlinkat` relative to the validated response fd so a swapped path
 /// cannot redirect the removal. A file whose mtime is in the future (clock skew)
 /// is conservatively KEPT.
-fn cleanup_stale_responses(dirs: &ValidatedDirs, cfg: &HelperConfig, max_age_secs: u64) {
+fn cleanup_stale_responses(
+    dirs: &ValidatedDirs,
+    cfg: &HelperConfig,
+    max_age_secs: u64,
+    budget: &mut usize,
+) {
     let now = std::time::SystemTime::now();
     let Ok(rd) = std::fs::read_dir(&cfg.response_dir) else {
         return;
@@ -718,25 +812,134 @@ fn cleanup_stale_responses(dirs: &ValidatedDirs, cfg: &HelperConfig, max_age_sec
             .and_then(|mtime| now.duration_since(mtime).ok())
             .is_some_and(|age| age.as_secs() >= max_age_secs);
         if stale {
+            if *budget == 0 {
+                return;
+            }
+            *budget -= 1;
             let _ = unlinkat(&dirs.response_fd, name.as_str(), UnlinkatFlags::NoRemoveDir);
         }
     }
 }
 
-/// Clean up orphaned files from the processing dir left by a crashed prior
-/// instance (KeepAlive restart). Each is root-owned (the dir is root-owned +
-/// 0700, validated at startup), so removing them is safe; we use unlinkat
-/// relative to the validated processing fd.
-fn cleanup_orphaned_processing(dirs: &ValidatedDirs, cfg: &HelperConfig) {
+/// Clean up what the processing dir still holds: files a crashed prior instance
+/// left (KeepAlive restart), and directories, which take a pass per level.
+fn cleanup_orphaned_processing(
+    dirs: &ValidatedDirs,
+    cfg: &HelperConfig,
+    stuck: &mut HashSet<OsString>,
+    budget: &mut usize,
+) {
     // Read the processing dir via its path (the fd validated it is root-owned).
-    let processing = cfg.state_dir.join(PROCESSING_DIR);
-    if let Ok(rd) = std::fs::read_dir(&processing) {
-        for entry in rd.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                let _ = unlinkat(&dirs.processing_fd, name, UnlinkatFlags::NoRemoveDir);
-            }
+    // The whole list first: removing a directory can add to it.
+    let entries = std::fs::read_dir(cfg.state_dir.join(PROCESSING_DIR));
+    let entries = entries.into_iter().flatten().flatten();
+    let names: Vec<_> = entries.map(|entry| entry.file_name()).collect();
+    for name in names {
+        if *budget == 0 {
+            return;
+        }
+        if stuck.contains(&name) {
+            continue;
+        }
+        let whole_budget = *budget == MAX_REMOVED_PER_PASS;
+        let got_somewhere = remove_claimed(dirs, cfg, &name, budget);
+        // A try the budget cut short proves nothing, unless it had all of it.
+        if !got_somewhere && (whole_budget || *budget > 0) {
+            stuck.insert(name);
         }
     }
+}
+
+/// How many entries one pass tries to remove, in all directories together. The
+/// user decides how many there are, and the next request waits for the pass. Few
+/// in tests, which have to make them first.
+const MAX_REMOVED_PER_PASS: usize = if cfg!(test) { 20 } else { 1000 };
+
+/// The name in the processing dir of a directory moved there to be removed.
+fn set_aside(inode: u64) -> String {
+    format!("dir.{inode}")
+}
+
+/// Whether the entry is the user's own: what is not, they could not move or empty.
+fn is_the_users(cfg: &HelperConfig, st: &FileStat) -> bool {
+    #[cfg(test)]
+    if tests::SOMEONE_ELSES.get() == Some(st.st_ino) {
+        return false;
+    }
+    st.st_uid == cfg.allowed_uid
+}
+
+/// Remove one entry of `dir`: a file, a link, an empty directory. No link is
+/// followed. `rmdir` first, because plain `unlink` on a directory is something
+/// BSD leaves open to root.
+fn remove_entry(dir: &OwnedFd, name: &OsStr) -> bool {
+    match unlinkat(dir, name, UnlinkatFlags::RemoveDir) {
+        Err(Errno::ENOTDIR) => unlinkat(dir, name, UnlinkatFlags::NoRemoveDir).is_ok(),
+        removed => removed.is_ok(),
+    }
+}
+
+/// Remove the entry `name` of the processing dir, or as much of it as `budget`
+/// allows. False if none of it would go.
+///
+/// A directory is still the user's: a process that has it open can fill it and
+/// swap what is in it. So root never walks a path through it. It opens only the
+/// directory itself, whose name in the processing dir is root's to change, and
+/// takes one level out of it: what [`remove_entry`] can remove is gone, and a
+/// directory that is not empty moves up into the processing dir, where the next
+/// pass finds it.
+fn remove_claimed(
+    dirs: &ValidatedDirs,
+    cfg: &HelperConfig,
+    name: &OsStr,
+    budget: &mut usize,
+) -> bool {
+    *budget -= 1;
+    if remove_entry(&dirs.processing_fd, name) {
+        return true;
+    }
+    let Ok(dir) = open_nofollow_dir_at(&dirs.processing_fd, name) else {
+        return false;
+    };
+    // Only what the user could empty too: a directory of theirs, and not a volume
+    // mounted on it.
+    let (Ok(st), Ok(processing)) = (fstat(&dir), fstat(&dirs.processing_fd)) else {
+        return false;
+    };
+    if !is_the_users(cfg, &st) || st.st_dev != processing.st_dev {
+        return false;
+    }
+    let entries = std::fs::read_dir(cfg.state_dir.join(PROCESSING_DIR).join(name));
+    let entries = entries.into_iter().flatten().flatten();
+    let mut got_somewhere = false;
+    for entry in entries.take(*budget) {
+        *budget -= 1;
+        let child = entry.file_name();
+        got_somewhere |= remove_entry(&dir, &child) || move_up(dirs, cfg, &dir, &child);
+    }
+    remove_entry(&dirs.processing_fd, name) || got_somewhere
+}
+
+/// Move the entry `name` of `dir` into the processing dir, if it is the user's.
+fn move_up(dirs: &ValidatedDirs, cfg: &HelperConfig, dir: &OwnedFd, name: &OsStr) -> bool {
+    let Ok(st) = fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW) else {
+        return false;
+    };
+    let new_name = set_aside(st.st_ino);
+    is_the_users(cfg, &st) && renameat(dir, name, &dirs.processing_fd, new_name.as_str()).is_ok()
+}
+
+/// What a helper process carries from one pass to the next.
+#[derive(Default)]
+pub struct Carried {
+    /// See [`expire_hold`].
+    renewed_at: Option<Instant>,
+    /// Why the request dir was rejected on the last pass. Logged when it changes:
+    /// a pass comes every second.
+    rejection: Option<String>,
+    /// What in the processing dir could not be removed, not to be tried again: an
+    /// immutable file, someone else's directory.
+    stuck: HashSet<OsString>,
 }
 
 /// One poll pass: re-validate the request DIR ownership (fd-based), then process
@@ -746,36 +949,84 @@ pub fn process_pending<P: PmsetDisableSleep, S: SleepReader>(
     dirs: &ValidatedDirs,
     pmset: &P,
     sleep: &S,
+    carried: &mut Carried,
+    now: Instant,
 ) -> usize {
     // Per-poll request-DIR ownership re-check (fd-based, uid==ALLOWED_UID).
     let request_dir_fd = match open_validated_request_dir(cfg) {
         Ok(fd) => fd,
         Err(e) => {
-            helper_log(cfg, "ERROR", &format!("request dir rejected: {e}"));
+            if carried.rejection.as_ref() != Some(&e) {
+                helper_log(cfg, "ERROR", &format!("request dir rejected: {e}"));
+                carried.rejection = Some(e);
+            }
             return 0;
         }
     };
+    if carried.rejection.take().is_some() {
+        helper_log(cfg, "INFO", "request dir accepted again");
+    }
 
     let mut count = 0;
     for base in list_request_bases(cfg) {
-        process_request(cfg, dirs, &request_dir_fd, pmset, sleep, &base);
+        process_request(
+            cfg,
+            dirs,
+            &request_dir_fd,
+            pmset,
+            sleep,
+            &mut carried.renewed_at,
+            now,
+            &base,
+        );
         count += 1;
     }
     count
 }
 
-/// Run one poll pass against the real seams (`MacPmset` / `MacSleepReader`), with
-/// startup dir validation + orphan cleanup. Used by `--once` and by each loop
-/// iteration of `--serve`.
+/// The `--serve` loop: one pass, then `pause` for the poll interval, for as long
+/// as `pause` says to go on. A pass that fails is tried again (bash's `|| true`).
+pub fn serve<P: PmsetDisableSleep, S: SleepReader>(
+    cfg: &HelperConfig,
+    pmset: &P,
+    sleep: &S,
+    lid: &dyn Lid,
+    now: impl Fn() -> Instant,
+    mut pause: impl FnMut(Duration) -> bool,
+) {
+    let mut carried = Carried::default();
+    loop {
+        let _ = process_once_with_seams(cfg, pmset, sleep, lid, &mut carried, now());
+        if !pause(Duration::from_secs(cfg.poll_secs)) {
+            return;
+        }
+    }
+}
+
+/// Run one poll pass against the real seams (`MacPmset` / `MacSleepReader` /
+/// `MacLid`), with startup dir validation + orphan cleanup. Used by `--once` and
+/// by each pass of [`serve`].
 pub fn process_once_with_seams<P: PmsetDisableSleep, S: SleepReader>(
     cfg: &HelperConfig,
     pmset: &P,
     sleep: &S,
+    lid: &dyn Lid,
+    carried: &mut Carried,
+    now: Instant,
 ) -> Result<usize, String> {
-    let dirs = validate_dirs(cfg)?;
-    cleanup_orphaned_processing(&dirs, cfg);
-    cleanup_stale_responses(&dirs, cfg, STALE_RESPONSE_SECS);
-    Ok(process_pending(cfg, &dirs, pmset, sleep))
+    let dirs = validate_dirs(cfg);
+    let processed = dirs.as_ref().map_or(0, |dirs| {
+        process_pending(cfg, dirs, pmset, sleep, carried, now)
+    });
+    // After the queue, so a renewal waiting in it counts. Even when the dirs are
+    // rejected: a helper that can no longer be asked to release must not hold on.
+    expire_hold(cfg, pmset, lid, &mut carried.renewed_at, now);
+    // Last, so neither waits for it.
+    let dirs = dirs?;
+    let mut budget = MAX_REMOVED_PER_PASS;
+    cleanup_orphaned_processing(&dirs, cfg, &mut carried.stuck, &mut budget);
+    cleanup_stale_responses(&dirs, cfg, STALE_RESPONSE_SECS, &mut budget);
+    Ok(processed)
 }
 
 #[cfg(test)]

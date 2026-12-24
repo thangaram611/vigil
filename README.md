@@ -103,7 +103,7 @@ vigil doctor
 1. Creates user state and log directories.
 2. Builds and copies `vigil` plus `vigil-lock-helper` into `~/Library/Application Support/vigil/bin/`.
 3. Installs the root LaunchDaemon helper and its per-user IPC directory matrix.
-4. Installs `/etc/newsyslog.d/vigil.conf` for daemon log rotation.
+4. Installs `/etc/newsyslog.d/vigil.conf` to rotate the daemon's and the root helper's log.
 5. Installs and bootstraps the user LaunchAgent.
 6. Writes the SwiftBar menu-bar plugin, if SwiftBar has a plugin folder configured.
 
@@ -118,7 +118,7 @@ vigil reload
 vigil uninstall
 ```
 
-`vigil uninstall` removes everything Vigil installed: the helper, newsyslog entry, LaunchAgent, install and runtime state, logs under `~/Library/Logs/vigil`, `~/.config/vigil`, the `~/.local/bin/vigil` symlink, and the menu-bar plugin with the folders SwiftBar keeps for it. It quits SwiftBar but leaves the app installed (`brew uninstall --cask swiftbar` removes it). To reinstall, run `./target/release/vigil setup` from the checkout.
+`vigil uninstall` removes everything Vigil installed: the helper, newsyslog entry, LaunchAgent, install and runtime state, logs under `~/Library/Logs/vigil`, `~/.config/vigil`, the `~/.local/bin/vigil` symlink, and the menu-bar plugin with the folders SwiftBar keeps for it. If the helper cannot end Vigil's hold, `uninstall` turns sleep back on itself. If sleep is disabled and that is not known to be Vigil's doing, it leaves that alone and says how to undo it. It quits SwiftBar but leaves the app installed (`brew uninstall --cask swiftbar` removes it). To reinstall, run `./target/release/vigil setup` from the checkout.
 
 macOS keeps a few records of its own that no command removes one by one: launchd's enable overrides, Login Items records, and any Input Monitoring or Accessibility grant for `vigil-lock-helper`, which you can remove in System Settings → Privacy & Security.
 
@@ -238,7 +238,7 @@ The icon is an eye: Vigil keeps watch while the Mac stays awake.
 | `vigil setup` | Install the user LaunchAgent, root helper, log rotation, install snapshot, and PATH link. |
 | `vigil start` / `vigil stop` | Bootstrap or boot out the LaunchAgent, and open or quit SwiftBar with it. |
 | `vigil reload` | Rebuild, re-sync install binaries, heal the PATH link, and restart launchd. |
-| `vigil status` | Say whether the Mac is staying awake, why, and who is working. `--verbose` adds the evidence; `--json` is schema version 2. |
+| `vigil status` | Say whether the Mac is staying awake, why, and who is working. `--verbose` adds the evidence; `--json` is schema version 3. |
 | `vigil refresh` | Request and acknowledge one daemon evaluation; consume release grace when automatic demand is zero. |
 | `vigil doctor` | Diagnose installation readiness. |
 | `vigil doctor --power` | Focus on `pmset`, helper, `caffeinate`, and assertion state. |
@@ -322,7 +322,7 @@ For the event-tap boundary and locked-use details, read [`docs/macos-lock-and-lo
 Two launchd jobs drive macOS runtime behavior:
 
 - **LaunchAgent `com.thangaram.vigil`** runs `<install_dir>/bin/vigil daemon` as the user. The daemon ticks every `VIGIL_TICK_SECS`, collects process identities once, reduces per-session evidence, removes invalid pidfiles, evaluates thermal and battery cutoffs, and decides whether a hold should be engaged.
-- **LaunchDaemon `com.thangaram.vigil.helper`** runs `vigil-root-helper --serve` as root. It accepts only `engage`, `release`, and `status` through a per-uid filesystem request/response queue. The helper validates request files by file descriptor and runs only fixed `/usr/bin/pmset -a disablesleep 0|1` argv.
+- **LaunchDaemon `com.thangaram.vigil.helper`** runs `vigil-root-helper --serve` as root. It accepts only `engage`, `release`, and `status` through a per-uid filesystem request/response queue. The helper validates request files by file descriptor and runs only fixed `pmset` and `ioreg` argv. The daemon renews a hold every 15 seconds; if it crashes or hangs, the helper ends the hold after 50.
 
 The daemon also owns a `caffeinate -i` child while active work exists. It never uses a display-awake assertion by default, so macOS can still turn displays off and show the Lock Screen.
 
@@ -348,7 +348,8 @@ Vigil is intentionally conservative:
 - The daemon never builds a privileged command from request content.
 - The root helper accepts only `engage`, `release`, and `status`.
 - Request and response files are validated with `O_NOFOLLOW` plus fd-based metadata checks.
-- The helper runs a fixed `pmset` argv with a cleared environment and pinned `PATH`.
+- The helper runs fixed `pmset` and `ioreg` argv with a cleared environment and pinned `PATH`.
+- A hold expires. If the daemon stops renewing it, its guards have stopped too, so the root helper restores the sleep setting after 50 seconds, and puts the Mac to sleep if the lid is closed. With the lid open, the `caffeinate` a dead or hung daemon leaves behind can still put off idle sleep for up to 30 minutes.
 - Thermal pressure releases the hold.
 - Low battery while unplugged releases the hold.
 - A release with the lid closed is followed by `pmset sleepnow`. macOS only sleeps on the lid *closing*, so without this a release would leave a closed Mac running.
@@ -387,7 +388,7 @@ Use the helper test seam only when explicitly testing the helper subprocess boun
 cargo test --features helper-test-seam
 ```
 
-Tests that spawn CPU-burning or long-lived children must use `BoundedCpuHog` or an equivalent self-bounded process-group guard. Do not hand-roll unbounded `while :; do :; done` children. See [`docs/testing.md`](./docs/testing.md).
+A test that spawns a CPU-burning or long-lived child must make it end by itself, and kill it when the test ends. Do not hand-roll unbounded `while :; do :; done` children. See [`docs/testing.md`](./docs/testing.md).
 
 ## Acknowledgements
 

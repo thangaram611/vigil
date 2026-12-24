@@ -11,15 +11,26 @@
 //!
 //! ## Compile-time test seam
 //! When built WITHOUT `--features helper-test-seam`, the shipped binary uses the
-//! REAL `MacPmset` / `MacSleepReader` and `require_root()` enforces root. The
-//! `helper-test-seam` feature swaps in the file-backed fakes and the non-root
-//! bypass (for the subprocess adversarial test). `VIGIL_ROOT_HELPER_TESTING=1`
-//! in the env is NEVER consulted — the red-team test proves it cannot flip the
-//! seam.
+//! REAL `MacPmset` / `MacSleepReader` / `MacLid` and `require_root()` enforces
+//! root. The `helper-test-seam` feature swaps in the file-backed fakes and the
+//! non-root bypass (for the subprocess adversarial test).
+//! `VIGIL_ROOT_HELPER_TESTING=1` in the env is NEVER consulted — the red-team
+//! test proves it cannot flip the seam.
 
 use std::process::ExitCode;
+use std::time::Instant;
 
-use vigil::helper::{self, HelperConfig};
+use vigil::helper;
+#[cfg(not(feature = "helper-test-seam"))]
+use vigil::power::{
+    lid::MacLid,
+    pmset::{MacPmset, MacSleepReader},
+};
+#[cfg(feature = "helper-test-seam")]
+use vigil::power::{
+    lid::fake::FakeLid,
+    pmset::fake::{FakePmset, FakeSleepReader},
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,6 +38,10 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(helper::ArgError::Help) => {
             print_usage();
+            return ExitCode::SUCCESS;
+        }
+        Err(helper::ArgError::HoldLeaseSecs) => {
+            println!("{}", helper::HOLD_LEASE.as_secs());
             return ExitCode::SUCCESS;
         }
         Err(e) => {
@@ -42,8 +57,21 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    #[cfg(feature = "helper-test-seam")]
+    let (pmset, sleep, lid) = (FakePmset, FakeSleepReader, FakeLid::default());
+    #[cfg(not(feature = "helper-test-seam"))]
+    let (pmset, sleep, lid) = (MacPmset, MacSleepReader, MacLid);
+
     if cfg.once {
-        match run_once(&cfg) {
+        let now = Instant::now();
+        match helper::process_once_with_seams(
+            &cfg,
+            &pmset,
+            &sleep,
+            &lid,
+            &mut helper::Carried::default(),
+            now,
+        ) {
             Ok(_) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("vigil-root-helper: {e}");
@@ -51,26 +79,12 @@ fn main() -> ExitCode {
             }
         }
     } else {
-        // --serve: poll forever. Validation failures inside the loop are logged
-        // and retried on the next tick (matching bash's `|| true` resilience).
-        loop {
-            let _ = run_once(&cfg);
-            std::thread::sleep(std::time::Duration::from_secs(cfg.poll_secs));
-        }
-    }
-}
-
-/// Run one poll pass with the appropriate seams (real vs feature-gated fakes).
-fn run_once(cfg: &HelperConfig) -> Result<usize, String> {
-    #[cfg(feature = "helper-test-seam")]
-    {
-        use vigil::power::pmset::fake::{FakePmset, FakeSleepReader};
-        helper::process_once_with_seams(cfg, &FakePmset, &FakeSleepReader)
-    }
-    #[cfg(not(feature = "helper-test-seam"))]
-    {
-        use vigil::power::pmset::{MacPmset, MacSleepReader};
-        helper::process_once_with_seams(cfg, &MacPmset, &MacSleepReader)
+        // --serve: poll forever.
+        helper::serve(&cfg, &pmset, &sleep, &lid, Instant::now, |poll| {
+            std::thread::sleep(poll);
+            true
+        });
+        ExitCode::SUCCESS
     }
 }
 
@@ -79,6 +93,7 @@ fn print_usage() {
         "usage: vigil-root-helper --serve --request-dir DIR --response-dir DIR \
          --state-dir DIR --log-file FILE --allowed-uid UID --allowed-user USER\n\
          \x20      vigil-root-helper --once  --request-dir DIR --response-dir DIR \
-         --state-dir DIR --log-file FILE --allowed-uid UID --allowed-user USER"
+         --state-dir DIR --log-file FILE --allowed-uid UID --allowed-user USER\n\
+         \x20      vigil-root-helper --hold-lease-secs"
     );
 }

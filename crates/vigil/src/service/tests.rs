@@ -20,7 +20,8 @@ use std::path::PathBuf;
 
 const GOLDEN_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden");
 
-/// The fixed sandbox root the Gate-0 goldens were captured under.
+/// The sandbox root the Gate-0 goldens were captured under. Only its name is used:
+/// nothing here creates it.
 const SBX: &str = "/private/tmp/vigil-golden-sbx";
 
 /// Build a `VigilConfig` whose render-relevant fields exactly reproduce the
@@ -65,8 +66,6 @@ fn golden_config() -> VigilConfig {
         newsyslog_file: crate::config::NEWSYSLOG_FILE.to_string(),
 
         tick_secs: 5,
-        stale_age_secs: 0,
-        stale_cpu_pct: 0.0,
         thermal_cooldown_secs: 0,
         battery_floor_pct: 0,
         start_wait_secs: 6,
@@ -166,6 +165,38 @@ fn newsyslog_render_matches_golden() {
         rendered, expected,
         "rendered newsyslog must match the golden byte-for-byte (user templated)"
     );
+}
+
+/// One bad line stops newsyslog for every log on the Mac, and the helper log's
+/// path has a space in it. So ask newsyslog itself, without letting it rotate.
+#[test]
+fn newsyslog_accepts_the_rules_and_finds_both_logs() {
+    let dir = tempfile::Builder::new()
+        .prefix("vigil newsyslog")
+        .tempdir()
+        .unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let logs = tempfile::tempdir().unwrap();
+    let mut cfg = golden_config();
+    cfg.log_file = logs.path().join("daemon.log").to_str().unwrap().into();
+    cfg.power_log_file = path("helper.log");
+    for log in [&cfg.log_file, &cfg.power_log_file] {
+        std::fs::write(log, vec![b'x'; 1100 * 1024]).unwrap();
+    }
+    std::fs::write(path("conf"), render_newsyslog(&cfg).unwrap()).unwrap();
+    let out = std::process::Command::new("/usr/sbin/newsyslog")
+        .args(["-n", "-r", "-v", "-f", &path("conf")])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    for log in [&cfg.log_file, &cfg.power_log_file] {
+        assert!(
+            said.lines()
+                .any(|l| l.starts_with(log.as_str()) && l.contains("trimming")),
+            "{log} is rotated: {said}"
+        );
+    }
 }
 
 #[test]

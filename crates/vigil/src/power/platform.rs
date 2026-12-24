@@ -5,7 +5,9 @@
 //! [`super::PowerMachine`], preserving its pure decision tests and side-effect
 //! ordering; the daemon tests drive the loop through a fake controller.
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use crate::ipc::HelperClient;
 use crate::power::caffeinate::CaffeinateAssertion;
@@ -18,6 +20,8 @@ pub trait PowerController {
     fn recover_startup(&mut self, active_count: u32, can_hold: bool, now_unix: i64) -> bool;
     fn engage(&mut self, now_unix: i64) -> Result<(), String>;
     fn reconcile_engaged(&mut self) -> Result<(), String>;
+    /// Keep an engaged hold alive: called often, asks the helper when due.
+    fn renew(&mut self, now: Instant) -> Result<(), String>;
     fn full_release(&mut self);
     fn soft_release(&mut self);
     fn observable_engaged(&self) -> bool;
@@ -54,6 +58,10 @@ where
         PowerMachine::reconcile_engaged(self)
     }
 
+    fn renew(&mut self, now: Instant) -> Result<(), String> {
+        PowerMachine::renew(self, now)
+    }
+
     fn full_release(&mut self) {
         PowerMachine::full_release(self);
     }
@@ -84,20 +92,18 @@ pub struct MacPowerController {
     sleep: crate::power::pmset::MacSleepReader,
     baseline_file: PathBuf,
     caffeinate_pidfile: PathBuf,
+    engage_sent: Cell<Option<Instant>>,
 }
 
 impl MacPowerController {
     pub fn new(cfg: &crate::config::VigilConfig) -> Self {
         Self {
-            ipc: crate::ipc::MacHelperClient {
-                request_dir: PathBuf::from(&cfg.power_request_dir),
-                response_dir: PathBuf::from(&cfg.power_response_dir),
-                timeout_secs: cfg.power_helper_timeout_secs,
-            },
+            ipc: crate::ipc::MacHelperClient::new(cfg),
             caffeinate: crate::power::caffeinate::MacCaffeinate,
             sleep: crate::power::pmset::MacSleepReader,
             baseline_file: PathBuf::from(&cfg.baseline_file),
             caffeinate_pidfile: PathBuf::from(&cfg.caffeinate_pidfile),
+            engage_sent: Cell::new(None),
         }
     }
 
@@ -119,6 +125,7 @@ impl MacPowerController {
             sleep: &self.sleep,
             baseline_file: self.baseline_file.clone(),
             caffeinate_pidfile: self.caffeinate_pidfile.clone(),
+            engage_sent: &self.engage_sent,
         }
     }
 }
@@ -137,6 +144,11 @@ impl PowerController for MacPowerController {
     fn reconcile_engaged(&mut self) -> Result<(), String> {
         let mut machine = self.machine();
         PowerController::reconcile_engaged(&mut machine)
+    }
+
+    fn renew(&mut self, now: Instant) -> Result<(), String> {
+        let mut machine = self.machine();
+        PowerController::renew(&mut machine, now)
     }
 
     fn full_release(&mut self) {

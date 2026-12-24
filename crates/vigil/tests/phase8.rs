@@ -174,42 +174,6 @@ fn native_loop_pending_cancelled_and_stale_job_state() {
     }
 }
 #[test]
-fn wrapper_actual_birth_preserves_pid_reuse_protection() {
-    use vigil::refcount::{GcDecision, gc_decision};
-    assert_eq!(
-        gc_decision(
-            "wrapper",
-            0,
-            true,
-            Some(1010),
-            Some(1000),
-            Some(0.0),
-            300,
-            1.0
-        ),
-        GcDecision::DropPidReuse
-    );
-    let start = vigil::procscan::ProcScanner::process_start(std::process::id()).unwrap();
-    let body = vigil::refcount::wrapper_pidfile_body(std::process::id(), "fixture", start);
-    assert_eq!(
-        vigil::refcount::field(&body, "start_ts"),
-        Some(start.to_string())
-    );
-    assert_eq!(
-        gc_decision(
-            "wrapper",
-            0,
-            true,
-            Some(start),
-            Some(start),
-            Some(0.0),
-            300,
-            1.0
-        ),
-        GcDecision::Keep
-    );
-}
-#[test]
 fn incremental_partial_replaced_truncated_oversized_and_zero_reread() {
     use std::cell::RefCell;
     use std::io::Write;

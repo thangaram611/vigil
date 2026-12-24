@@ -387,3 +387,26 @@ fn response_is_validated_root_owned_by_client() {
         "response not group/other writable"
     );
 }
+
+#[test]
+fn hold_lease_secs_prints_the_lease() {
+    let output = Command::new(env!("CARGO_BIN_EXE_vigil-root-helper"))
+        .arg("--hold-lease-secs")
+        .output()
+        .expect("spawn vigil-root-helper");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "50\n");
+}
+
+#[test]
+fn a_renewal_is_silent() {
+    let e = Env::new();
+    e.write_request("e", "engage\n");
+    e.run(false);
+    let (events, log) = (e.events(), fs::read_to_string(&e.log_file).unwrap());
+    e.write_request("again", "engage\n");
+    e.run(false);
+    assert!(e.response("again").contains("status=ok"));
+    assert_eq!(e.events(), events, "no second pmset");
+    assert_eq!(fs::read_to_string(&e.log_file).unwrap(), log, "no log line");
+}

@@ -27,7 +27,7 @@ pub mod thermal;
 // library so `debug::render` (a library module) and the binary both use it.
 pub mod output;
 
-// Test-only helpers shared by the crate's in-crate unit tests (e.g. the
-// leak-proof `BoundedCpuHog`). Compiled only under `cfg(test)`.
+// Test-only helpers shared by the crate's in-crate unit tests. Compiled only
+// under `cfg(test)`.
 #[cfg(test)]
 mod testutil;

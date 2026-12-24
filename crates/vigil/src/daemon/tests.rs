@@ -6,15 +6,20 @@
 //! The lock stale-recovery + tick-file byte tests live in the `lock` and `tick`
 //! submodules respectively.
 
-use std::cell::RefCell;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use super::{ActivityFlags, SLICE, act, desired_hold, wait};
+use super::lock::{self, LockOutcome};
+use super::{ActivityFlags, Daemon, SLICE, act, desired_hold, refresh, renew, wait};
+use crate::config::VigilConfig;
 use crate::ipc::{HelperClient, IpcError, Response};
 use crate::power::PowerMachine;
 use crate::power::caffeinate::CaffeinateAssertion;
-use crate::power::platform::PowerController;
+use crate::power::lid::Lid;
+use crate::power::platform::{MacPowerController, PowerController};
 use crate::power::pmset::SleepReader;
 
 // ── desired-hold predicate truth table (bin/vigil-daemon:156-159) ─────────────
@@ -51,7 +56,9 @@ fn the_wait_between_ticks_is_timed_not_counted() {
     let mut slept = Vec::new();
     wait(
         SLICE * 3,
+        Instant::now,
         || false,
+        |_| {},
         |asked| {
             slept.push(asked);
             std::thread::sleep(asked * 3);
@@ -65,10 +72,12 @@ fn a_signal_ends_the_wait() {
     let mut polls = 0;
     wait(
         Duration::from_secs(3600),
+        Instant::now,
         || {
             polls += 1;
             polls == 3
         },
+        |_| {},
         |_| {},
     );
     assert_eq!(polls, 3);
@@ -213,6 +222,7 @@ struct Harness {
     ipc: FakeIpc,
     caffeinate: FakeCaffeinate,
     sleep: FakeSleep,
+    engage_sent: Cell<Option<Instant>>,
 }
 impl Harness {
     fn new(initial_sd: u8) -> Self {
@@ -234,6 +244,7 @@ impl Harness {
             sleep_file,
             baseline_file,
             caffeinate_pidfile,
+            engage_sent: Cell::new(None),
             _dir: dir,
         }
     }
@@ -244,6 +255,7 @@ impl Harness {
             sleep: &self.sleep,
             baseline_file: self.baseline_file.clone(),
             caffeinate_pidfile: self.caffeinate_pidfile.clone(),
+            engage_sent: &self.engage_sent,
         }
     }
     /// Like [`Self::machine`] but with an injected IPC seam (e.g. a failing helper)
@@ -258,6 +270,7 @@ impl Harness {
             sleep: &self.sleep,
             baseline_file: self.baseline_file.clone(),
             caffeinate_pidfile: self.caffeinate_pidfile.clone(),
+            engage_sent: &self.engage_sent,
         }
     }
     fn sd(&self) -> u8 {
@@ -280,6 +293,8 @@ struct TraitFakePower {
     reconcile_result: Result<(), String>,
     observable: bool,
     orphaned: bool,
+    /// Startup recovery asks for a release, and the hold stays.
+    release_fails: bool,
 }
 
 impl Default for TraitFakePower {
@@ -290,14 +305,19 @@ impl Default for TraitFakePower {
             reconcile_result: Ok(()),
             observable: false,
             orphaned: false,
+            release_fails: false,
         }
     }
 }
 
 impl PowerController for TraitFakePower {
-    fn recover_startup(&mut self, _active_count: u32, can_hold: bool, _now_unix: i64) -> bool {
+    fn recover_startup(&mut self, active_count: u32, can_hold: bool, _now_unix: i64) -> bool {
         self.events.push("recover_startup");
-        can_hold
+        if active_count > 0 && can_hold {
+            return self.reconcile_result.is_ok();
+        }
+        self.observable &= self.release_fails;
+        false
     }
 
     fn engage(&mut self, _now_unix: i64) -> Result<(), String> {
@@ -308,6 +328,11 @@ impl PowerController for TraitFakePower {
     fn reconcile_engaged(&mut self) -> Result<(), String> {
         self.events.push("reconcile_engaged");
         self.reconcile_result.clone()
+    }
+
+    fn renew(&mut self, _now: Instant) -> Result<(), String> {
+        self.events.push("renew");
+        Ok(())
     }
 
     fn full_release(&mut self) {
@@ -896,4 +921,238 @@ fn act_idle_leaves_kept_soft_release_baseline_untouched() {
         h.events().is_empty(),
         "no helper traffic when baseline=1 (not a leak)"
     );
+}
+
+// ── the renewals that keep the helper's lease running ─────────────────────────
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+fn act_wanting_a_hold(power: &mut dyn PowerController, engaged: bool) -> bool {
+    let flags = ActivityFlags::default();
+    act(
+        power, true, engaged, 1, false, false, 60, "on AC", flags, NOW,
+    )
+}
+
+#[test]
+fn an_engaged_hold_is_renewed_every_15_s_whatever_the_tick() {
+    for tick in [1, 5, 40, 3600] {
+        let h = Harness::new(0);
+        let mut m = h.machine();
+        let mut engaged = act_wanting_a_hold(&mut m, false);
+        let start = h.engage_sent.get().unwrap();
+        let clock = Cell::new(start);
+        let mut asked = Vec::new();
+        while clock.get() < start + HOUR {
+            wait(
+                Duration::from_secs(tick),
+                || clock.get(),
+                || false,
+                |now| {
+                    let before = h.ipc.events.borrow().len();
+                    renew(&mut m, engaged, now);
+                    if h.ipc.events.borrow().len() > before {
+                        asked.push(now.duration_since(start).as_millis());
+                    }
+                },
+                |slept| clock.set(clock.get() + slept),
+            );
+            engaged = act_wanting_a_hold(&mut m, engaged);
+        }
+        let every_15_s: Vec<u128> = (1..240).map(|n| n * 15_000).collect();
+        assert_eq!(asked, every_15_s, "tick {tick}s");
+        assert!(engaged);
+    }
+}
+
+#[test]
+fn a_failed_renewal_waits_for_the_next_mark_and_keeps_the_hold() {
+    struct DeafIpc<'a> {
+        clock: &'a Cell<Instant>,
+        asked: RefCell<Vec<Instant>>,
+    }
+    impl HelperClient for DeafIpc<'_> {
+        fn request(&self, _: crate::helper::validate::Action) -> Result<Response, IpcError> {
+            self.asked.borrow_mut().push(self.clock.get());
+            Err(IpcError::Timeout)
+        }
+    }
+    let h = Harness::new(0);
+    let engaged = act_wanting_a_hold(&mut h.machine(), false);
+    let start = h.engage_sent.get().unwrap();
+    let clock = Cell::new(start);
+    let ipc = DeafIpc {
+        clock: &clock,
+        asked: RefCell::new(Vec::new()),
+    };
+    let mut m = h.machine_with_ipc(&ipc);
+    let log = crate::testutil::logged(|| {
+        wait(
+            Duration::from_secs(50),
+            || clock.get(),
+            || false,
+            |now| renew(&mut m, engaged, now),
+            |slept| clock.set(clock.get() + slept),
+        )
+    });
+    let marks = [15, 30, 45].map(|secs| start + Duration::from_secs(secs));
+    assert_eq!(*ipc.asked.borrow(), marks);
+    assert_eq!(log.matches("WARN").count(), 3, "{log}");
+    assert_eq!(log.matches("root helper timed out").count(), 3, "{log}");
+    // The hold is still there, so the next tick has nothing to repair: a closed
+    // lid sees no release and does not sleep the Mac.
+    assert!(act_wanting_a_hold(&mut m, engaged));
+    assert_eq!(ipc.asked.borrow().len(), 3, "no other request");
+}
+
+#[test]
+fn nothing_is_renewed_without_a_hold() {
+    let h = Harness::new(0);
+    let mut m = h.machine();
+    let clock = Cell::new(Instant::now());
+    let wait_a_minute = |m: &mut dyn PowerController, engaged| {
+        wait(
+            Duration::from_secs(60),
+            || clock.get(),
+            || false,
+            |now| renew(m, engaged, now),
+            |slept| clock.set(clock.get() + slept),
+        )
+    };
+    wait_a_minute(&mut m, false);
+    assert!(h.events().is_empty(), "never engaged");
+
+    assert!(act_wanting_a_hold(&mut m, false));
+    let flags = ActivityFlags::default();
+    let engaged = act(
+        &mut m, false, true, 0, false, false, 60, "on AC", flags, NOW,
+    );
+    wait_a_minute(&mut m, engaged);
+    assert_eq!(h.events(), ["helper engage", "helper release"]);
+}
+
+/// A closed lid that counts the times it was told to sleep.
+struct ClosedLid(Rc<Cell<u32>>);
+
+impl Lid for ClosedLid {
+    fn closed(&self) -> bool {
+        true
+    }
+    fn lock_display(&self) {
+        panic!("startup recovery does not lock the display");
+    }
+    fn sleep_now(&self) -> bool {
+        self.0.set(self.0.get() + 1);
+        true
+    }
+}
+
+#[test]
+fn a_hold_released_at_startup_sleeps_a_closed_mac() {
+    // (label, SleepDisabled was 1, demand, can hold, release fails, reconcile fails)
+    //  -> (engaged, sleeps)
+    let cases = [
+        ("work ended", true, 0, true, false, false, false, 1),
+        ("a guard cuts", true, 1, false, false, false, false, 1),
+        ("still working: kept", true, 1, true, false, false, true, 0),
+        ("the release failed", true, 0, true, true, false, false, 0),
+        ("the reconcile failed", true, 1, true, false, true, false, 0),
+        ("already over", false, 0, true, false, false, false, 0),
+    ];
+    for (label, was_held, demand, can_hold, release_fails, reconcile_fails, engaged, sleeps) in
+        cases
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::load(dir.path().join("absent").to_str().unwrap(), None).unwrap();
+        let power = TraitFakePower {
+            observable: was_held,
+            release_fails,
+            reconcile_result: if reconcile_fails {
+                Err("caffeinate".into())
+            } else {
+                Ok(())
+            },
+            ..Default::default()
+        };
+        let slept = Rc::new(Cell::new(0));
+        let mut daemon = daemon_in(dir.path(), cfg, Box::new(power));
+        daemon.lid = Box::new(ClosedLid(slept.clone()));
+        daemon.recover_hold(demand, can_hold, NOW);
+        assert_eq!(daemon.engaged, engaged, "{label}: engaged");
+        assert_eq!(slept.get(), sleeps, "{label}: sleeps");
+    }
+}
+
+fn daemon_in(dir: &Path, cfg: VigilConfig, power: Box<dyn PowerController>) -> Daemon {
+    let LockOutcome::Acquired(lock) = lock::acquire(&dir.join("lock")) else {
+        panic!("lock not acquired");
+    };
+    let identity = refresh::DaemonIdentity { pid: 1, start: 1 };
+    Daemon::new(cfg, power, lock, identity, Arc::default(), Arc::default())
+}
+
+/// The recorded start is what tells a reused process id from the agent it was.
+#[test]
+fn gc_keeps_only_the_pidfile_of_the_process_it_was_written_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = crate::config::load(dir.path().join("absent").to_str().unwrap(), None).unwrap();
+    cfg.active_dir = dir.path().to_str().unwrap().to_string();
+    let mut daemon = daemon_in(dir.path(), cfg, Box::<TraitFakePower>::default());
+    let running = |pid, zombie| crate::procscan::ProcRecord {
+        pid,
+        exe: "claude".into(),
+        cmdline: "claude".into(),
+        start_time: 1000,
+        parent: None,
+        same_user: true,
+        zombie,
+    };
+    daemon.last_records = vec![running(11, false), running(12, false), running(14, true)];
+    // (process id, recorded start, kept)
+    let cases = [
+        (11, 1000, true),  // the live process
+        (12, 999, false),  // its id, reused
+        (13, 1000, false), // dead
+        (14, 1000, false), // dead, not reaped yet
+    ];
+    let pidfile = |pid| dir.path().join(format!("cli-claude-{pid}.pid"));
+    for (pid, start, _) in cases {
+        let body = crate::refcount::pidfile_body("cli-claude", pid, "claude", start);
+        std::fs::write(pidfile(pid), body).unwrap();
+    }
+    daemon.gc(NOW);
+    for (pid, start, kept) in cases {
+        assert_eq!(pidfile(pid).exists(), kept, "{pid} recorded at {start}");
+    }
+}
+
+/// The loop's own wait and the real controller, with a request dir nobody serves.
+#[test]
+fn the_daemon_posts_a_renewal_while_it_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let mut cfg = crate::config::load(&path("absent"), None).unwrap();
+    cfg.power_request_dir = path("requests");
+    cfg.power_response_dir = path("responses");
+    cfg.power_helper_timeout_secs = 1;
+    cfg.tick_secs = 16;
+    std::fs::create_dir(&cfg.power_request_dir).unwrap();
+    std::fs::create_dir(&cfg.power_response_dir).unwrap();
+    let requests = PathBuf::from(&cfg.power_request_dir);
+    let requests = || -> Vec<String> {
+        let entries = std::fs::read_dir(&requests).unwrap();
+        let read = |e: std::io::Result<std::fs::DirEntry>| std::fs::read_to_string(e?.path());
+        entries.map(|e| read(e).unwrap()).collect()
+    };
+    let power = Box::new(MacPowerController::new(&cfg));
+    let mut daemon = daemon_in(dir.path(), cfg, power);
+    let clock = Cell::new(Instant::now());
+    let wait = |daemon: &mut Daemon| {
+        daemon.wait_for_next_tick(|| clock.get(), |slept| clock.set(clock.get() + slept));
+    };
+    wait(&mut daemon);
+    assert!(requests().is_empty(), "nothing held, nothing to renew");
+    daemon.engaged = true;
+    wait(&mut daemon);
+    assert_eq!(requests(), ["engage\n"]);
 }

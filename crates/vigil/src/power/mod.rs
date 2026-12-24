@@ -25,11 +25,18 @@ pub mod lid;
 pub mod platform;
 pub mod pmset;
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use crate::ipc::HelperClient;
+use crate::ipc::{HelperClient, IpcError, Response};
 use caffeinate::CaffeinateAssertion;
 use pmset::SleepReader;
+
+/// How often the daemon asks again for a hold it has. The root helper lets go
+/// [`HOLD_LEASE`](crate::helper::HOLD_LEASE) after the last `engage`, so two in
+/// a row can fail before a hold is at risk.
+pub const RENEW_EVERY: Duration = Duration::from_secs(15);
 
 /// Parse the `SleepDisabled` value out of the daemon `baseline.json`. FAIL-SAFE:
 /// returns `0` (sleep-enabled = release target 0) on missing/corrupt/non-(0|1).
@@ -108,6 +115,8 @@ pub struct PowerMachine<'a, I: HelperClient, C: CaffeinateAssertion, S: SleepRea
     pub baseline_file: PathBuf,
     /// `caffeinate.pid` path. Content is the bare pid, byte-identical to bash.
     pub caffeinate_pidfile: PathBuf,
+    /// When this process last sent the helper an `engage`.
+    pub engage_sent: &'a Cell<Option<Instant>>,
 }
 
 impl<I: HelperClient, C: CaffeinateAssertion, S: SleepReader> PowerMachine<'_, I, C, S> {
@@ -213,28 +222,44 @@ impl<I: HelperClient, C: CaffeinateAssertion, S: SleepReader> PowerMachine<'_, I
     pub fn engage(&self, now_unix: i64) -> Result<(), String> {
         self.capture_baseline(now_unix)
             .map_err(|e| format!("capture baseline: {e}"))?;
-        self.ipc
-            .engage()
+        self.helper_engage()
             .map_err(|e| format!("helper engage: {e}"))?;
         self.spawn_caffeinate()
             .map_err(|e| format!("spawn caffeinate: {e}"))?;
         Ok(())
     }
 
+    /// Ask the helper to engage, and note when. Noted before the answer: a
+    /// request that times out is tried again a [`RENEW_EVERY`] after it was
+    /// sent, not after it was given up on.
+    fn helper_engage(&self) -> Result<(), IpcError> {
+        self.engage_sent.set(Some(Instant::now()));
+        self.ipc.engage().map(|_| ())
+    }
+
     /// Full release: helper release → ALWAYS kill caffeinate even if release
     /// failed → clear daemon baseline.json. Mirrors bash `vigil_pmset_release`,
-    /// which does not return early on a failed helper release.
-    pub fn full_release(&self) {
-        self.helper_release();
+    /// which does not return early on a failed helper release. Returns the
+    /// helper's answer, if one came.
+    pub fn full_release(&self) -> Option<Response> {
+        let answer = self.helper_release();
         self.kill_caffeinate();
         self.clear_baseline();
+        answer
     }
 
     /// Ask the helper to release. A failure does not stop the caller's cleanup,
     /// but it is logged: the helper may not have let the Mac sleep again.
-    fn helper_release(&self) {
-        if let Err(e) = self.ipc.release() {
-            tracing::warn!("helper release failed: {e}");
+    fn helper_release(&self) -> Option<Response> {
+        match self.ipc.release() {
+            Ok(answer) => Some(answer),
+            Err(e) => {
+                tracing::warn!("helper release failed: {e}");
+                match e {
+                    IpcError::HelperError(answer) => Some(answer),
+                    _ => None,
+                }
+            }
         }
     }
 
@@ -253,15 +278,30 @@ impl<I: HelperClient, C: CaffeinateAssertion, S: SleepReader> PowerMachine<'_, I
         let sd = self.sleep.read();
         let (reassert, respawn) = reconcile_decision(sd, self.caffeinate_alive());
         if reassert {
-            self.ipc
-                .engage()
+            self.helper_engage()
                 .map_err(|e| format!("reconcile helper engage: {e}"))?;
+            // The helper ends a hold nobody renewed, and logs it where only
+            // root can read. A read that failed looks the same from here.
+            tracing::warn!("hold not seen (SleepDisabled {sd}): engaged again");
         }
         if respawn {
             self.spawn_caffeinate()
                 .map_err(|e| format!("reconcile respawn: {e}"))?;
         }
         Ok(())
+    }
+
+    /// Ask the helper to keep an engaged hold, unless it was asked less than
+    /// [`RENEW_EVERY`] ago. A daemon that recovered an intact hold has not asked
+    /// yet, and the lease it found may be nearly over. The answer is not waited
+    /// for: [`Self::reconcile_engaged`] sees every tick whether the hold is there.
+    pub fn renew(&self, now: Instant) -> Result<(), String> {
+        let asked = self.engage_sent.get();
+        if asked.is_some_and(|sent| now.duration_since(sent) < RENEW_EVERY) {
+            return Ok(());
+        }
+        self.engage_sent.set(Some(now));
+        self.ipc.renew().map_err(|e| format!("helper engage: {e}"))
     }
 
     /// Startup recovery for an unclean daemon restart. Returns `true` iff the
@@ -300,7 +340,6 @@ impl<I: HelperClient, C: CaffeinateAssertion, S: SleepReader> PowerMachine<'_, I
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::{IpcError, Response};
     use std::cell::RefCell;
     use std::path::PathBuf;
 
@@ -505,6 +544,7 @@ mod tests {
         ipc: FakeIpc,
         caffeinate: FakeCaffeinate,
         sleep: FakeSleep,
+        engage_sent: Cell<Option<Instant>>,
     }
     impl Harness {
         fn new(initial_sd: u8) -> Self {
@@ -526,6 +566,7 @@ mod tests {
                 sleep_file,
                 baseline_file,
                 caffeinate_pidfile,
+                engage_sent: Cell::new(None),
                 _dir: dir,
             }
         }
@@ -536,6 +577,7 @@ mod tests {
                 sleep: &self.sleep,
                 baseline_file: self.baseline_file.clone(),
                 caffeinate_pidfile: self.caffeinate_pidfile.clone(),
+                engage_sent: &self.engage_sent,
             }
         }
         fn sd(&self) -> u8 {
@@ -608,6 +650,59 @@ mod tests {
             h.events().iter().filter(|e| *e == "helper engage").count() >= 2,
             "reconcile requested helper engage"
         );
+    }
+
+    /// The helper ends a hold nobody renews, and says so only in its own
+    /// root-owned log.
+    #[test]
+    fn a_hold_taken_again_is_logged() {
+        let h = Harness::new(0);
+        let m = h.machine();
+        m.engage(1700000000).unwrap();
+
+        let intact = crate::testutil::logged(|| m.reconcile_engaged().unwrap());
+        assert_eq!(intact, "", "a hold that is there is not news");
+
+        std::fs::write(&h.sleep_file, "0\n").unwrap();
+        let log = crate::testutil::logged(|| m.reconcile_engaged().unwrap());
+        assert_eq!(log.matches("WARN").count(), 1, "{log}");
+        assert!(log.contains("hold not seen (SleepDisabled 0)"), "{log}");
+    }
+
+    #[test]
+    fn three_renewals_fit_in_a_lease() {
+        // The helper takes the third one a poll later.
+        let taken = RENEW_EVERY * 3 + Duration::from_secs(1);
+        assert!(taken < crate::helper::HOLD_LEASE);
+    }
+
+    #[test]
+    fn any_engage_sent_counts_as_a_renewal() {
+        let h = Harness::new(0);
+        let m = h.machine();
+        let engages = || h.events().iter().filter(|e| *e == "helper engage").count();
+        m.engage(1700000000).unwrap();
+        let sent = h.engage_sent.get().expect("engage is noted");
+        let just_short = RENEW_EVERY - Duration::from_millis(1);
+        m.renew(sent + just_short).unwrap();
+        assert_eq!(engages(), 1, "not due: the engage was the renewal");
+        m.renew(sent + RENEW_EVERY).unwrap();
+        assert_eq!(engages(), 2, "due");
+        m.renew(sent + RENEW_EVERY + just_short).unwrap();
+        assert_eq!(engages(), 2, "a renewal counts too");
+
+        // A restarted daemon found the hold intact and sent nothing yet.
+        h.engage_sent.set(None);
+        m.reconcile_engaged().unwrap();
+        m.renew(Instant::now()).unwrap();
+        assert_eq!(engages(), 3, "the lease may be old: due at once");
+
+        // It found the hold gone and engaged again: that was the renewal.
+        h.engage_sent.set(None);
+        std::fs::write(&h.sleep_file, "0\n").unwrap();
+        m.reconcile_engaged().unwrap();
+        m.renew(Instant::now()).unwrap();
+        assert_eq!(engages(), 4, "one round trip, not two");
     }
 
     #[test]
@@ -761,6 +856,7 @@ mod tests {
             sleep: &h.sleep,
             baseline_file: h.baseline_file.clone(),
             caffeinate_pidfile: h.caffeinate_pidfile.clone(),
+            engage_sent: &h.engage_sent,
         };
         let err = m.engage(1700000000).unwrap_err();
         assert_eq!(
@@ -797,18 +893,45 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_helper_release_is_logged() {
-        use std::sync::{Arc, Mutex};
-        struct Capture(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Capture {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
+    fn a_full_release_returns_the_helpers_answer() {
+        struct Answers(fn() -> Result<Response, IpcError>);
+        impl HelperClient for Answers {
+            fn request(&self, _: crate::helper::validate::Action) -> Result<Response, IpcError> {
+                (self.0)()
             }
         }
+        fn answer(status: &str) -> Response {
+            Response {
+                status: status.into(),
+                action: "release".into(),
+                baseline: "0".into(),
+                current: "1".into(),
+                message: String::new(),
+            }
+        }
+        let h = Harness::new(1);
+        let release = |ipc: Answers| {
+            PowerMachine {
+                ipc: &ipc,
+                caffeinate: &h.caffeinate,
+                sleep: &h.sleep,
+                baseline_file: h.baseline_file.clone(),
+                caffeinate_pidfile: h.caffeinate_pidfile.clone(),
+                engage_sent: &h.engage_sent,
+            }
+            .full_release()
+        };
+        assert_eq!(release(Answers(|| Ok(answer("ok")))), Some(answer("ok")));
+        assert_eq!(
+            release(Answers(|| Err(IpcError::HelperError(answer("error"))))),
+            Some(answer("error")),
+            "a refusal is an answer too"
+        );
+        assert_eq!(release(Answers(|| Err(IpcError::Timeout))), None);
+    }
+
+    #[test]
+    fn a_failed_helper_release_is_logged() {
         let h = Harness::new(1);
         let failing = FailingIpc;
         let m = PowerMachine {
@@ -817,21 +940,12 @@ mod tests {
             sleep: &h.sleep,
             baseline_file: h.baseline_file.clone(),
             caffeinate_pidfile: h.caffeinate_pidfile.clone(),
+            engage_sent: &h.engage_sent,
         };
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let writer = {
-            let log = log.clone();
-            move || Capture(log.clone())
-        };
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(writer)
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        let log = crate::testutil::logged(|| {
             m.full_release();
             m.soft_release();
         });
-        let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
         assert_eq!(log.matches("WARN").count(), 2, "{log}");
         assert_eq!(log.matches("helper release failed").count(), 2, "{log}");
     }
@@ -862,6 +976,7 @@ mod tests {
             sleep: &h.sleep,
             baseline_file: h.baseline_file.clone(),
             caffeinate_pidfile: h.caffeinate_pidfile.clone(),
+            engage_sent: &h.engage_sent,
         };
         assert!(
             m.caffeinate_alive(),
@@ -908,6 +1023,7 @@ mod tests {
             sleep: &h.sleep,
             baseline_file: h.baseline_file.clone(),
             caffeinate_pidfile: bad_pidfile.clone(),
+            engage_sent: &h.engage_sent,
         };
         let err = m.spawn_caffeinate().unwrap_err();
         assert_eq!(
@@ -984,6 +1100,7 @@ mod tests {
             sleep: &h.sleep,
             baseline_file: h.baseline_file.clone(),
             caffeinate_pidfile: h.caffeinate_pidfile.clone(),
+            engage_sent: &h.engage_sent,
         };
         // Record the stale caffeinate pid as the current hold.
         std::fs::write(&h.caffeinate_pidfile, format!("{STALE}\n")).unwrap();

@@ -45,7 +45,8 @@ communicate only through a per-uid, file-based IPC queue. A third native binary,
    │  ├─ fstat-validate: regular, owner==allowed-uid, nlink==1,    │
    │  │     not group/other-writable, body ≤ 64 bytes              │
    │  ├─ accept only one action: engage / release / status         │
-   │  └─ run FIXED /usr/bin/pmset -a disablesleep 0|1 (env_clear)  │
+   │  ├─ run FIXED /usr/bin/pmset -a disablesleep 0|1 (env_clear)  │
+   │  └─ no engage for 50 s: end the hold by itself                │
    └───────────────────────────────▲────────────────────────────────┘
                                     │
                 writes wrapper PID  │
@@ -162,28 +163,41 @@ the old single-element `@VIGIL_DAEMON_PATH@` argv and is not the source of truth
 `vigil-root-helper` is **not** a per-request one-shot. Its `main()` is a thin
 shell: `parse_args` → `require_root` (`geteuid()==0`; the non-root bypass is
 compile-time-only and cannot be flipped by any env var) → `--once` (one pass) or
-`--serve` (forever loop `loop { run_once(); sleep(poll_secs) }`, `poll_secs`
-default 1, floored ≥1). Each `--serve` iteration re-validates the IPC dirs,
-cleans up `processing/` leftovers from a crashed prior instance (KeepAlive
-restart), then processes pending requests; validation failures are swallowed and
-retried next tick.
+`--serve` (`helper::serve`: a pass, then a sleep of `poll_secs`, forever;
+`poll_secs` default 1, floored ≥1). Each pass re-validates the IPC dirs, processes
+pending requests, ends a hold whose lease is over, and only then cleans up: what
+`processing/` still holds (a crashed prior instance, a directory not yet taken
+apart) and old responses. It tries at most 1000 entries a pass, so that no amount
+of them delays a request or the end of a hold. Validation failures are swallowed
+and retried next tick. A rejected request dir is logged when that changes, not on
+every pass.
 
 **IPC protocol.** The client (daemon) writes a request file `0600` via
 `O_CREAT|O_EXCL` then atomically renames it to `req.<id>` (high-entropy id). The
 helper claims it by `renameat`-ing it into the root-owned `processing/` subdir,
-`O_NOFOLLOW`-opens the moved file, `fstat`s **that fd** (must be a regular file,
-owner == allowed-uid, `nlink==1`, not group/other-writable), reads the body
-bounded to 64 bytes from the **same fd**, and parses exactly one of
+opens the moved file with `O_NOFOLLOW` and `O_NONBLOCK` (opening a FIFO would
+otherwise wait for a writer, and the helper with it), `fstat`s **that fd** (must
+be a regular file, owner == allowed-uid, `nlink==1`, not group/other-writable),
+reads the body bounded to 64 bytes from the **same fd**, and parses exactly one of
 `engage|release|status` on a single newline-terminated line with no trailing
 content. Every check operates on an fd's `fstat`, never a path-based
 `metadata`/`is_file`, to close TOCTOU and symlink-redirect attacks. On any
-rejection the helper removes the moved file and (when the id is charset-valid)
-writes an error response, so a rejection never becomes a client timeout and the
-queue never accumulates poison files. The helper writes a five-line
-`key=value` response (`status/action/baseline/current/message`) via `O_CREAT|O_EXCL`
-temp → `fchmod 0644` → `renameat` to `resp.<id>` relative to the validated
-response-dir fd. The client polls the response dir up to
-`power_helper_timeout_secs`, validates `resp.<id>` once with `O_NOFOLLOW` +
+rejection the helper removes the moved entry and (when the id is charset-valid and
+at most 200 bytes) writes an error response, so a rejection never becomes a client
+timeout. A directory is taken apart one level a pass, because the user may still
+have it open and change what is in it: root opens only the directory itself,
+removes what it can by name relative to that fd, and moves a directory that is not
+empty up into `processing/` for the next pass. It follows no link, and empties or
+moves up only a directory the user owns, on the same volume. So some things stay:
+an immutable file, a non-empty directory someone else owns, a mounted volume. The
+helper leaves them in `processing/` and does not try them again until it restarts;
+an entry it cannot even move, such as an immutable file, stays in the queue. The
+helper writes a five-line `key=value` response
+(`status/action/baseline/current/message`) via `O_CREAT|O_EXCL` temp → `fchmod
+0644` → `renameat` to `resp.<id>` relative to the validated response-dir fd. A
+rejection says `current=unknown`, because reading it starts a process, which is
+slow when a pass rejects hundreds of entries. The client polls the response dir up
+to `power_helper_timeout_secs`, validates `resp.<id>` once with `O_NOFOLLOW` +
 fstat (uid==0, regular, `nlink==1`, not group/other-writable) and reads from the
 same fd. Helper validates requests, client validates responses; neither side's
 validation is optimized away.
@@ -192,13 +206,38 @@ validation is optimized away.
 
 - `engage`: idempotent baseline capture (read live `SleepDisabled`, write the
   helper's own `state_dir/baseline` `0600` unless already engaged + present),
-  run `pmset` set 1, mark `state_dir/engaged`. On pmset failure → error,
-  engaged is NOT marked.
+  mark `state_dir/engaged`, run `pmset` set 1. The mark comes first so that a
+  helper that dies in between leaves no hold it cannot end. On pmset failure →
+  error, and a mark this engage made is removed. When the hold is already intact
+  (engaged, and `SleepDisabled` reads 1) it is a renewal: no `pmset -a`, no log line.
 - `release`: if NOT engaged → no-op (must not clobber an externally-set
   `SleepDisabled`); else target = the helper's baseline (corrupt/missing ⇒ 0,
   fail-safe), run `pmset` set target, mark released, KEEP the baseline file. On
   pmset failure → error, KEEP engaged for retry.
 - `status`: always ok.
+- no request at all: 50 s after the last accepted `engage` (`HOLD_LEASE`) the
+  helper releases by itself and logs why. If that left `SleepDisabled` at 0 and
+  the lid is closed, it runs `pmset sleepnow`. On pmset failure it stays engaged
+  and tries again 50 s later. Only an accepted `engage` renews, and a renewal
+  waiting in the queue is served before the lease is judged. The time is kept in
+  memory, on a clock that stops while the Mac sleeps; a helper that starts and
+  finds `engaged` gives it a full 50 s.
+
+The daemon renews every 15 s while it holds (`RENEW_EVERY`), from the loop that
+runs the thermal and battery guards and never from another thread: when that loop
+stops, so do the renewals. A renewal is an `engage` whose answer nobody waits for,
+because a slow helper must not stall that loop. At most one is outstanding: the
+client takes it back before it sends anything else, so it cannot be served after a
+release of the same daemon's. One that an earlier, killed daemon left could be:
+requests are served in name order, not by age. The `status` request at startup
+bounds that: whatever was queued before it is served before anything sent after
+its answer. If no answer comes, the lease bounds it. A full disk means that no
+renewal can be written, so a healthy daemon's hold ends after the lease (measured
+at 51 s): the safe direction. A renewal still there after 15 s was never taken;
+that is logged, the next one goes out, and the hold stays. `vigil-root-helper
+--hold-lease-secs` prints the lease without needing root, which is how `vigil
+doctor` recognises an installed helper from before it. That is the file; doctor
+also warns when the helper that runs started before the file was installed.
 
 The helper keeps its own `baseline`/`engaged` state files under its `state_dir`,
 distinct from the daemon-side `baseline.json`.
@@ -212,8 +251,9 @@ wait honors INT/TERM and SIGUSR1; SIGUSR1 requests a wakeup, not proof of refres
 The wait is timed against the clock: counted as fifty 100 ms sleeps it ran 8 s
 on a quiet Mac and 27 s on a busy one, because at background priority every
 sleep ends late (measured 2026-12-23). Readers of the tick take the daemon for
-stopped only after a minute awake without one (`tick::stale`); a late tick is a
-busy Mac. A tick from before the Mac last woke (`kern.waketime`) is aged from
+stopped only when its hold must be over too: awake for a tick, the lease and 5 s
+without a new one (`tick::stale`; 60 s at the default tick). A late tick is a busy
+Mac. A tick from before the Mac last woke (`kern.waketime`) is aged from
 the wake, since a sleeping daemon cannot write one.
 Recovery uses the same activity collector before retaining a leftover baseline.
 It does not restore old grace or recreate detached-work ownership from old files.
@@ -221,7 +261,8 @@ It does not restore old grace or recreate detached-work ownership from old files
 Single-instance remains guarded by the existing directory lock. Clean shutdown
 releases the hold, removes daemon pid/tick state and releases the lock. The
 closed-lid follow-ups remain required: `sleepnow` after release and
-`displaysleepnow` when the lid closes under a hold.
+`displaysleepnow` when the lid closes under a hold. A shutdown skips them: a
+`vigil reload` over SSH with the lid closed must not sleep the Mac mid-command.
 
 ## Tick schema and refresh
 
@@ -302,17 +343,18 @@ as evidence.
 
 Diagnostics use the same collector/reducers and read the cached VS Code gate,
 without creating files, GC, provider list commands or helper requests. Status
-JSON schema 2 separates fresh `activity` from `cached_policy` and includes policy
+JSON schema 3 separates fresh `activity` from `cached_policy` and includes policy
 age/identity plus per-session evidence, reason and foreground wait. It replaces
 legacy active/total pidfile ratios with explicit working/waiting/idle/unknown
 counts, detected hosts, wrappers and uncertain demand.
 
 The helper view validates static installation/IPC permissions and reads launchd
-and available process identity. Responsiveness is **unchecked**: presence does
-not verify a responsive helper. This is a warning, so doctor and power doctor
-exit 0 when required static checks pass. Concrete missing/invalid installation
-remains an error. `status` always exits 0 except for invalid usage. Operational
-power paths retain the separate helper IPC contract.
+and the pid and start time of the helper that runs. Responsiveness is
+**unchecked**: presence does not verify a responsive helper. This is a warning,
+so doctor and power doctor exit 0 when required static checks pass. Concrete
+missing/invalid installation remains an error. `status` always exits 0 except
+for invalid usage. Operational power paths retain the separate helper IPC
+contract.
 
 ## Why a root helper instead of runtime sudo
 
@@ -333,13 +375,17 @@ The helper boundary is intentionally narrow:
 - helper response, state, and log directories are root-owned and not
   group/other-writable; the user daemon also rejects helper response files that
   are not regular, root-owned files;
-- the helper runs only the fixed `/usr/bin/pmset -a disablesleep 0|1` argv,
-  built with `env_clear()` and a pinned `PATH`, never from request content;
+- the helper runs only fixed argv, with `env_clear()` and a pinned `PATH`, never
+  from request content: `/usr/bin/pmset -a disablesleep 0|1`, `/usr/bin/pmset -g`
+  to read it back, and, when its own timer ends a hold, `/usr/sbin/ioreg` to read
+  the lid and `/usr/bin/pmset sleepnow`;
 - the helper tracks active engagement separately from its retained baseline, so
   each fresh engage re-captures current system state and idle releases do not
   run `pmset`;
 - setup/uninstall may still prompt for admin access to install, bootstrap,
-  bootout, or remove root-owned files.
+  bootout, or remove root-owned files. Uninstall boots the helper out before it
+  looks at `SleepDisabled`, so that nothing can take the hold again. If Vigil's
+  hold is still on then, it runs `sudo /usr/bin/pmset -a disablesleep 0`.
 
 This reduces noisy repeated sudo execution but increases responsibility: Vigil
 owns a persistent privileged component, so the request queue is treated as a
@@ -382,12 +428,17 @@ re-assert. Quit the other tool first.
 
 ## Crash recovery
 
+A daemon that crashes or hangs stops renewing. Unless it is back within 50 s, the
+root helper ends the hold.
+
 If the daemon restarts and finds `baseline.json`, it refreshes live process
 evidence through the shared collector before deciding what to do. If verified or
 uncertain work or wrappers still demand a hold and thermal/battery guards allow it,
 vigil keeps the captured baseline and reasserts `SleepDisabled=1` plus
 `caffeinate -i`. If no active work remains, it restores the captured baseline and
-clears the stale state. This recovery runs once, before the tick loop starts.
+clears the stale state; if that ended a hold and the lid is closed, it runs `pmset
+sleepnow` like any other release. This recovery runs once, before the tick loop
+starts.
 
 ## Why `caffeinate -i`
 
@@ -429,7 +480,7 @@ So:
   `vscode-copilot-chat.state`, and the serialized `refresh.lock` /
   `refresh.request` protocol slot.
 - Logs: `~/Library/Logs/vigil/` (created by `vigil setup`); the daemon log is
-  `<log_dir>/daemon.log`.
+  `<log_dir>/daemon.log`. newsyslog rotates it and the root helper's log at 1 MiB.
 
 The root helper's tree lives separately under `VIGIL_ROOT =
 /Library/Application Support/vigil` with per-uid IPC dirs

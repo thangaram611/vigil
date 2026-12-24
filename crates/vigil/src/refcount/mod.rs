@@ -1,8 +1,8 @@
-//! PID-file refcount + stale GC — the Rust port of `lib/refcount.sh`.
+//! PID-file refcount — the Rust port of `lib/refcount.sh`.
 //!
 //! The on-disk pidfile body is BYTE-IDENTICAL to bash so the 5.7 cutover reads
 //! either side. count/list parse ONLY the filename (the bash refcount tests
-//! create empty-body pidfiles), while GC and field extraction read the body.
+//! create empty-body pidfiles), while field extraction reads the body.
 
 use std::path::{Path, PathBuf};
 
@@ -208,138 +208,11 @@ pub fn list(
         .collect()
 }
 
-// ── stale GC ───────────────────────────────────────────────────────────────────
-
-/// The GC decision for one pidfile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GcDecision {
-    Keep,
-    DropDead,
-    DropPidReuse,
-    DropIdle,
-}
-
-/// Pure GC decision for ONE entry given live probe results. Branch order is
-/// LOAD-BEARING (mirrors `vigil_refcount_gc`):
-///   (a) `!pid_alive`                                            -> DropDead
-///   (b) on-disk start_ts != live start_ts (both Some)          -> DropPidReuse
-///   (c) name != "wrapper" && age > stale && cpu < stale_cpu    -> DropIdle
-///   else                                                       -> Keep
-///
-/// (a) and (b) apply to wrappers too; the wrapper carve-out is ONLY for the idle
-/// branch (c).
-#[allow(clippy::too_many_arguments)]
-pub fn gc_decision(
-    name: &str,
-    age: i64,
-    pid_alive: bool,
-    on_disk_start: Option<i64>,
-    live_start: Option<i64>,
-    cpu_pct: Option<f64>,
-    stale_age_secs: u32,
-    stale_cpu_pct: f64,
-) -> GcDecision {
-    // (a) dead pid — drop unconditionally (applies to wrapper too).
-    if !pid_alive {
-        return GcDecision::DropDead;
-    }
-    // (b) pid reuse — start_ts mismatch (both present). Applies to wrapper too.
-    if let (Some(d), Some(l)) = (on_disk_start, live_start)
-        && d != l
-    {
-        return GcDecision::DropPidReuse;
-    }
-    // (c) idle — old + low cpu. Wrapper is carved out of THIS branch only.
-    if name != "wrapper"
-        && age > stale_age_secs as i64
-        && let Some(cpu) = cpu_pct
-        && cpu < stale_cpu_pct
-    {
-        return GcDecision::DropIdle;
-    }
-    GcDecision::Keep
-}
-
 /// `kill(pid, 0) == 0` — true iff the PID exists (and we may signal it).
 pub(crate) fn pid_alive(pid: u32) -> bool {
     // SAFETY: kill with signal 0 performs no signal delivery, only existence /
     // permission checking; always safe to call.
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-}
-
-/// Live GC over `active_dir`: for each entry, gather probes (kill(pid,0),
-/// start_ts and cpu via the sysinfo `System`) and remove files whose
-/// decision != Keep.
-///
-/// `start_time()` (sysinfo, unix seconds) == bash `ps -o lstart=` -> epoch at
-/// whole-second granularity; both feed the reuse-equality check, which only
-/// needs change detection.
-///
-/// CPU contract: sysinfo computes `cpu_usage()` from a time diff between two
-/// refreshes, so the FIRST `with_cpu()` refresh of any process yields `0.0`
-/// (sysinfo `system.rs`: "a process needs to be refreshed **twice**"). A single
-/// refresh would make every busy agent read `0.0 < stale_cpu_pct` and get
-/// DropIdle'd — inverting bash, which reads the real `ps -o %cpu=` decayed
-/// average. So `gc` performs the required two `with_cpu()` refreshes itself,
-/// spaced by [`sysinfo::MINIMUM_CPU_UPDATE_INTERVAL`], BEFORE reading cpu. This
-/// makes `gc` correct on any `System`, including a freshly-constructed one (the
-/// procscan path uses a different `System` instance, so we cannot rely on a
-/// prior cpu refresh having happened on this one).
-pub fn gc(
-    active_dir: &Path,
-    sys: &mut sysinfo::System,
-    stale_age_secs: u32,
-    stale_cpu_pct: f64,
-    now: i64,
-) {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate};
-    // Read the active dir FIRST and bail before paying any scan cost when there
-    // is nothing to GC (the common idle case). gc() runs every daemon tick, and
-    // each non-empty pass walks the whole process table TWICE with a mandatory
-    // ~200ms sleep wedged between — so skipping it when empty removes the single
-    // heaviest per-tick cost on an idle machine. (Kept ProcessesToUpdate::All:
-    // narrowing the refresh to specific pids on this long-lived `System` would
-    // let stale pids from prior ticks accumulate and feed a reused-pid a wrong
-    // start_time/cpu into gc_decision.)
-    let entries = read_entries(active_dir);
-    if entries.is_empty() {
-        return;
-    }
-    // Refresh scoped to cpu + (implicit) start_time for the probe. Two refreshes
-    // spaced by MINIMUM_CPU_UPDATE_INTERVAL are REQUIRED for non-zero cpu_usage().
-    let kind = ProcessRefreshKind::nothing().with_cpu();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
-    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
-
-    for e in entries {
-        let alive = pid_alive(e.pid);
-        let proc_ = sys.process(Pid::from(e.pid as usize));
-        let live_start = proc_.map(|p| p.start_time() as i64);
-        let cpu = proc_.map(|p| p.cpu_usage() as f64);
-        let on_disk_start = field(&e.body, "start_ts").and_then(|s| s.parse::<i64>().ok());
-        let age = now - e.mtime;
-        let decision = gc_decision(
-            &e.name,
-            age,
-            alive,
-            on_disk_start,
-            live_start,
-            cpu,
-            stale_age_secs,
-            stale_cpu_pct,
-        );
-        if decision != GcDecision::Keep {
-            let _ = std::fs::remove_file(&e.path);
-            tracing::debug!(
-                "gc {:?} pid={} name={} age={}s",
-                decision,
-                e.pid,
-                e.name,
-                age
-            );
-        }
-    }
 }
 
 #[cfg(test)]
@@ -357,106 +230,5 @@ mod tests {
             Some(("wrapper".into(), 1004))
         );
         assert_eq!(parse_pidfile_basename("nodash"), None);
-    }
-
-    /// Backdate a file's mtime by `secs` seconds (so `gc` sees it as aged).
-    fn backdate_mtime(path: &Path, secs: i64) {
-        let m = std::fs::metadata(path).unwrap();
-        let mtime = m
-            .modified()
-            .unwrap()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64
-            - secs;
-        let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-        let tv = libc::timeval {
-            tv_sec: mtime as libc::time_t,
-            tv_usec: 0,
-        };
-        let times = [tv, tv]; // [atime, mtime]
-        // SAFETY: cpath is a valid NUL-terminated path; times points at 2 timevals.
-        let rc = unsafe { libc::utimes(cpath.as_ptr(), times.as_ptr()) };
-        assert_eq!(rc, 0, "utimes must succeed");
-    }
-
-    /// REGRESSION (finding 1, high/sysinfo-notify): the LIVE `gc()` must meet
-    /// sysinfo's two-refresh cpu contract before reading `cpu_usage()`. A single
-    /// refresh yields `cpu==0.0` for every process, so a busy agent whose pidfile
-    /// has aged past `stale_age_secs` would read `0.0 < stale_cpu_pct` and get
-    /// DropIdle'd — inverting bash (which reads the real `ps -o %cpu=`). This test
-    /// spawns a CPU-burning child, writes an aged `cli-claude` pidfile for it, and
-    /// asserts `gc()` KEEPS the file (alive + matching start_ts + high cpu).
-    ///
-    /// Robustness: `gc`'s cpu probe is a single ~`MINIMUM_CPU_UPDATE_INTERVAL`
-    /// (~200ms) sample, and under heavy machine load (load avg > cores) the
-    /// scheduler can starve even a tight spin-loop below `stale_cpu_pct` for one
-    /// such window — a flake unrelated to the contract under test. We therefore
-    /// re-sample with a bounded retry: a correct double-refresh reads the child's
-    /// true (high) usage on at least one attempt, while the single-refresh
-    /// regression this guards against reads `0.0` on EVERY attempt, so it still
-    /// fails deterministically. (Production is unaffected by the starvation case:
-    /// the idle branch only fires on pidfiles older than `stale_age_secs`, and the
-    /// daemon re-touches every live matched agent's pidfile each 5s tick, so a busy
-    /// agent never reaches a 30s-stale pidfile there.)
-    #[test]
-    fn gc_keeps_busy_agent_with_aged_pidfile() {
-        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
-
-        // A busy-loop child: burns ~100% of a core. `BoundedCpuHog` makes it
-        // leak-proof — it self-terminates after 60s even if orphaned, leads its
-        // own process group, and is SIGKILL'd + reaped by its `Drop` on panic OR
-        // normal exit (so a failed assertion below cannot leave it spinning).
-        // 60s dwarfs the test's worst case (10 retries × ~200ms), so the
-        // self-bound never ends the workload under test.
-        let hog = crate::testutil::BoundedCpuHog::spawn(60);
-        let pid = hog.pid();
-
-        // Read the child's live start_ts via the same sysinfo path gc uses, so
-        // the pid-reuse branch (b) cannot fire on a start_ts mismatch.
-        let mut sys = sysinfo::System::new();
-        let kind = ProcessRefreshKind::nothing().with_cpu();
-        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
-        let live_start = sys
-            .process(sysinfo::Pid::from(pid as usize))
-            .map(|p| p.start_time() as i64)
-            .expect("child must be visible to sysinfo");
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let pidfile = dir.path().join(format!("cli-claude-{pid}.pid"));
-
-        // stale_age_secs=30, stale_cpu_pct=0.5 (the documented defaults). The
-        // child is burning ~100% cpu, so the idle branch (c) must NOT fire — but
-        // re-sample to ride out a single scheduler-starved cpu window under load.
-        let mut kept = false;
-        for _ in 0..10 {
-            // Recreate the aged pidfile (a starved sample may have dropped it).
-            std::fs::write(
-                &pidfile,
-                pidfile_body("cli-claude", pid, "claude", live_start),
-            )
-            .expect("write pidfile");
-            // Age the pidfile well past the default stale window (30s).
-            backdate_mtime(&pidfile, 600);
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64;
-
-            gc(dir.path(), &mut sys, 30, 0.5, now);
-            if pidfile.exists() {
-                kept = true;
-                break;
-            }
-        }
-
-        // `hog` is dropped here (or on an assertion panic below) — its `Drop`
-        // SIGKILLs the process group and reaps it; no manual kill needed.
-        assert!(
-            kept,
-            "gc must KEEP an aged pidfile for a busy (high-cpu) live agent across \
-             repeated samples; a single-refresh cpu probe would read 0.0 every \
-             time and wrongly DropIdle it"
-        );
     }
 }

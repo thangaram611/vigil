@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "launchd_loaded": false,
   "daemon_pid": null,
   "daemon_scan_state": "unloaded",
@@ -16,7 +16,7 @@
   "caffeinate_alive": false,
   "thermal": "ok",
   "battery": "AC 90%",
-  "power_helper": {"binary_valid":false,"launchdaemon_valid":false,"launchd_loaded":false,"process_pid":null,"process_start":null,"ipc_permissions_valid":false,"responsiveness":"unchecked"},
+  "power_helper": {"binary_valid":false,"hold_lease_secs":null,"binary_modified":null,"launchdaemon_valid":false,"launchd_loaded":false,"process_pid":null,"process_start":null,"ipc_permissions_valid":false,"responsiveness":"unchecked"},
   "power_assertions_state": "none",
   "power_assertions": []
 }

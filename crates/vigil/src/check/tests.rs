@@ -1,4 +1,4 @@
-//! Read-only diagnostic classification and version 2 JSON golden checks.
+//! Read-only diagnostic classification and version 3 JSON golden checks.
 
 use super::*;
 use crate::config::VigilConfig;
@@ -7,15 +7,16 @@ use std::sync::Mutex;
 
 const GOLDEN_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden");
 
-/// The fixed sandbox root the Gate-0 goldens were captured under.
+/// The sandbox root the Gate-0 goldens were captured under. The tests run in a
+/// folder of their own, and [`ScopedSandbox::golden`] puts its path in here.
 const SBX: &str = "/private/tmp/vigil-golden-sbx";
 
 /// FIXED_NOW the goldens pin (`date +%s` stub → 1700000000).
 const FIXED_NOW: i64 = 1_700_000_000;
 
 /// Serializes the env-mutating byte-stability tests (cargo runs tests in parallel
-/// threads; these set VIGIL_ASSERTIONS_FIXTURE / the fixture seams + the shared
-/// fixed sandbox under SBX, so they must not overlap).
+/// threads; these set VIGIL_ASSERTIONS_FIXTURE / the fixture seams, so they must
+/// not overlap).
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 // Deterministic launchd and power-reading seams.
@@ -149,8 +150,10 @@ fn readonly_collection_keeps_busy_and_waiting_sessions_separate() {
     }
     let dir = tempfile::tempdir().unwrap();
     let cfg = golden_config_under(dir.path());
+    // A link, not a copy: macOS kills a copy of a system binary before it runs,
+    // and the test then races the dead process leaving the process table.
     let executable = dir.path().join("claude");
-    std::fs::copy("/bin/sleep", &executable).unwrap();
+    std::os::unix::fs::symlink("/bin/sleep", &executable).unwrap();
     let mut children = Vec::new();
     for _ in 0..2 {
         children.push(BoundedSleep(
@@ -260,6 +263,8 @@ fn json_clean_matches_golden_byte_for_byte() {
     );
     report.snapshot.power_helper = HelperInspection {
         binary_valid: false,
+        hold_lease_secs: None,
+        binary_modified: None,
         launchdaemon_valid: false,
         launchd_loaded: false,
         process_pid: None,
@@ -275,9 +280,9 @@ fn json_clean_matches_golden_byte_for_byte() {
     };
     let got = report.snapshot.to_json();
 
-    let expected = read_golden("status_clean.json");
+    let expected = sbx.golden("status_clean.json");
     sbx.clear_fixture_env();
-    assert_eq!(got, expected, "status --json version 2 golden");
+    assert_eq!(got, expected, "status --json version 3 golden");
 }
 
 #[test]
@@ -301,6 +306,8 @@ fn json_assertions_ok_state_projects_holders() {
     );
     report.snapshot.power_helper = HelperInspection {
         binary_valid: false,
+        hold_lease_secs: None,
+        binary_modified: None,
         launchdaemon_valid: false,
         launchd_loaded: false,
         process_pid: None,
@@ -316,8 +323,7 @@ fn json_assertions_ok_state_projects_holders() {
     };
     let got = report.snapshot.to_json();
 
-    let golden = read_golden("status_assertions.json");
-    let expected = golden;
+    let expected = sbx.golden("status_assertions.json");
 
     sbx.clear_fixture_env();
     assert_eq!(
@@ -339,26 +345,43 @@ fn empty_assertions_fixture_yields_none_state() {
     assert_eq!(summary.state(), "none");
 }
 
-// ── helpers ───────────────────────────────────────────────────────────────────
+// ── the root helper's own answer about its lease ──────────────────────────────
 
-fn read_golden(name: &str) -> String {
-    std::fs::read_to_string(PathBuf::from(GOLDEN_DIR).join(name))
-        .unwrap_or_else(|e| panic!("read golden {name}: {e}"))
+#[test]
+fn the_hold_lease_is_what_the_root_helper_answers() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let helper = dir.path().join("vigil-root-helper");
+    let answer = |script: &str| {
+        std::fs::write(&helper, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ask_hold_lease(&helper)
+    };
+    // HOME is set here and must not reach it.
+    assert_eq!(
+        answer("[ \"$*\" = --hold-lease-secs ] && echo ${HOME:-50}"),
+        Some(50)
+    );
+    assert_eq!(
+        answer("echo 'vigil-root-helper: unknown argument: --hold-lease-secs' >&2; exit 64"),
+        None,
+        "a root helper from before the lease"
+    );
 }
 
-/// A fixed-path sandbox under `SBX` so the rendered provider paths match the
-/// goldens byte-for-byte. Creates the codex session dir + a session file pinned
-/// to `mtime == FIXED_NOW` (the only single-clock way to reproduce the golden's
-/// `codex.exists:true` / `latest_activity_age_secs:0`). Cleaned up on drop.
+// ── helpers ───────────────────────────────────────────────────────────────────
+
+/// A sandbox of this test's own. Creates the codex session dir + a session file
+/// pinned to `mtime == FIXED_NOW` (the only single-clock way to reproduce the
+/// golden's `codex.exists:true` / `latest_activity_age_secs:0`).
 struct ScopedSandbox {
-    root: PathBuf,
+    dir: tempfile::TempDir,
 }
 
 impl ScopedSandbox {
     fn new() -> Self {
-        let root = PathBuf::from(SBX);
-        // Fresh tree (the goldens were captured under a freshly-made SBX).
-        let _ = std::fs::remove_dir_all(&root);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         for sub in [
             "state/active",
             "logs",
@@ -375,11 +398,18 @@ impl ScopedSandbox {
             .join("home/provider/codex/sessions/2026/06/12/rollout-2026-06-12T00-00-00-test.jsonl");
         std::fs::write(&codex_file, "{}\n").unwrap();
         set_mtime(&codex_file, FIXED_NOW);
-        Self { root }
+        Self { dir }
     }
 
     fn golden_config(&self) -> VigilConfig {
-        golden_config_under(&self.root)
+        golden_config_under(self.dir.path())
+    }
+
+    /// The golden file, as if it had been captured in this sandbox.
+    fn golden(&self, name: &str) -> String {
+        std::fs::read_to_string(PathBuf::from(GOLDEN_DIR).join(name))
+            .unwrap_or_else(|e| panic!("read golden {name}: {e}"))
+            .replace(SBX, self.dir.path().to_str().unwrap())
     }
 
     fn clear_fixture_env(&self) {
@@ -390,12 +420,6 @@ impl ScopedSandbox {
             std::env::remove_var("VIGIL_ASSERTIONS_FIXTURE");
             std::env::remove_var("VIGIL_VSCODE_PS_FIXTURE");
         }
-    }
-}
-
-impl Drop for ScopedSandbox {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -411,7 +435,7 @@ fn set_mtime(path: &Path, secs: i64) {
 
 /// The golden-env `VigilConfig` parameterized to a sandbox root (mirrors the
 /// service-test `golden_config`, but rooted at the live sandbox so paths resolve
-/// to real created dirs while staying byte-identical to the captured strings).
+/// to real created dirs).
 fn golden_config_under(root: &Path) -> VigilConfig {
     let r = root.to_string_lossy().into_owned();
     let support = "/Library/Application Support/vigil".to_string();
@@ -448,8 +472,6 @@ fn golden_config_under(root: &Path) -> VigilConfig {
         newsyslog_file: crate::config::NEWSYSLOG_FILE.to_string(),
 
         tick_secs: 5,
-        stale_age_secs: 0,
-        stale_cpu_pct: 0.0,
         thermal_cooldown_secs: 0,
         battery_floor_pct: 0,
         start_wait_secs: 6,
@@ -471,4 +493,27 @@ fn golden_config_under(root: &Path) -> VigilConfig {
         idle_after_sec: 300,
         thermal_cpu_limit_floor: None,
     }
+}
+
+/// `launchd` stands in for the root helper: root runs it, and this test does not.
+#[test]
+fn a_root_process_is_found_with_its_start_time() {
+    let records = ProcScanner::new().collect();
+    assert_eq!(running_helper("/sbin/launchd", &records), Some(1));
+    let start = ProcScanner::start_of_any_user(1).expect("launchd has a start time");
+    let now = chrono::Utc::now().timestamp();
+    assert!((1_600_000_000..now).contains(&start), "{start}");
+
+    let us = std::env::current_exe().unwrap();
+    assert_eq!(
+        running_helper(us.to_str().unwrap(), &records),
+        None,
+        "this user's own run of the binary is not the helper"
+    );
+    assert_eq!(ProcScanner::start_of_any_user(i32::MAX as u32), None);
+    let own = std::process::id();
+    assert_eq!(
+        ProcScanner::start_of_any_user(own),
+        ProcScanner::process_start(own)
+    );
 }

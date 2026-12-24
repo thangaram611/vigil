@@ -499,8 +499,8 @@ code was added by the research task. Do not change native lock chord rules.
    cargo test --features helper-test-seam # if helper boundary is touched
    ```
 
-   No CPU-burning test unless it uses `BoundedCpuHog` or the documented equivalent
-   with self-deadline, private process group and cleanup/reap guarantees. Check
+   No CPU-burning test unless it follows `docs/testing.md`, with self-deadline,
+   private process group and cleanup/reap guarantees. Check
    unchanged transcript files aren't reread and that budgets expose unknown.
 7. **Install acceptance after implementation.** `vigil reload`, then `vigil doctor`:
    LaunchAgent runs `~/Library/Application Support/vigil/bin`, not target/debug.

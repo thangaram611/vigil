@@ -697,7 +697,7 @@ fn new_descendant_after_host_exit_inherits_a_live_witness_and_outlives_it() {
 }
 
 #[test]
-fn wrapper_registration_uses_live_start_identity_and_gc_keeps_quiet_wrapper() {
+fn wrapper_registration_uses_live_start_identity() {
     let sandbox = Sandbox::new();
     let root = sandbox.root.path();
     let mut command = Command::new(env!("CARGO_BIN_EXE_vigil"));
@@ -723,9 +723,6 @@ fn wrapper_registration_uses_live_start_identity_and_gc_keeps_quiet_wrapper() {
         .parse()
         .unwrap();
     assert_eq!(registered, ProcScanner::process_start(pid).unwrap());
-    let mut system = sysinfo::System::new();
-    vigil::refcount::gc(&active, &mut system, 0, 0.0, chrono::Utc::now().timestamp());
-    assert!(path.is_file(), "quiet live wrapper must survive GC");
     wait_for(|| group.child.try_wait().unwrap().is_some());
     assert!(group.child.wait().unwrap().success());
     assert!(!path.exists(), "normal wrapper exit cleans registration");

@@ -72,9 +72,10 @@ pub fn capture_request(
     target: DaemonIdentity,
     acknowledged: Option<&str>,
 ) -> io::Result<Option<RefreshRequest>> {
+    // O_NONBLOCK: opening a FIFO would wait for a writer, and the daemon with it.
     let mut file = match OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(state_dir.join("refresh.request"))
     {
         Ok(file) => file,
@@ -536,6 +537,33 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::write(&path, "version=1\ntoken=aaaaaaaa\npid=42\n").unwrap();
         assert!(capture_request(dir.path(), target, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_fifo_in_place_of_a_request_is_not_waited_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh.request");
+        let mode = nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR;
+        nix::unistd::mkfifo(&path, mode).unwrap();
+        // Opening a FIFO to read waits for a writer. If the capture does that,
+        // become the writer, so that it fails this test instead of hanging it.
+        let (done, captured) = std::sync::mpsc::channel::<()>();
+        let rescue = std::thread::spawn(move || {
+            captured.recv_timeout(Duration::from_secs(3)).is_err()
+                && OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(path)
+                    .is_ok()
+        });
+        let target = DaemonIdentity {
+            pid: 42,
+            start: 100,
+        };
+        let request = capture_request(dir.path(), target, None).unwrap();
+        let _ = done.send(());
+        assert!(!rescue.join().unwrap(), "the capture was stuck on the FIFO");
+        assert_eq!(request, None);
     }
 
     #[test]

@@ -17,6 +17,8 @@
 //!   not group/other-writable), and read the body from the SAME fd — NEVER
 //!   re-open by path after the check (re-opening re-introduces the TOCTOU).
 //! - on timeout, remove the request file.
+//! - a renewal of a hold is posted the same way, but nobody waits for the answer
+//!   ([`HelperClient::renew`]); the helper's sweep removes it.
 //!
 //! ## Matched-pair validation (defense in depth)
 //! The helper validates requests AND this client validates responses. Neither
@@ -24,6 +26,7 @@
 //! non-root process in the per-uid response dir must NOT be able to forge a
 //! `status=ok` response.
 
+use std::cell::Cell;
 use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -115,6 +118,12 @@ pub trait HelperClient {
     fn status(&self) -> Result<Response, IpcError> {
         self.request(Action::Status)
     }
+
+    /// Ask the helper to keep the hold, without waiting for its answer. An error
+    /// means that this could not be sent, or that the last one was never taken.
+    fn renew(&self) -> Result<(), IpcError> {
+        self.engage().map(|_| ())
+    }
 }
 
 /// Parse the five `key=value` response lines. Unknown keys ignored; missing keys
@@ -186,12 +195,44 @@ fn read_validated_response(resp_path: &Path) -> Result<String, IpcError> {
 
 /// Configuration for the real file-based client.
 pub struct MacHelperClient {
-    pub request_dir: PathBuf,
-    pub response_dir: PathBuf,
-    pub timeout_secs: u32,
+    request_dir: PathBuf,
+    response_dir: PathBuf,
+    timeout_secs: u32,
+    /// The last renewal posted, until the next request.
+    renewal: Cell<Option<PathBuf>>,
 }
 
 impl MacHelperClient {
+    pub fn new(cfg: &crate::config::VigilConfig) -> Self {
+        Self {
+            request_dir: PathBuf::from(&cfg.power_request_dir),
+            response_dir: PathBuf::from(&cfg.power_response_dir),
+            timeout_secs: cfg.power_helper_timeout_secs,
+            renewal: Cell::new(None),
+        }
+    }
+
+    /// Put a request where the helper finds it. Returns its path and the path the
+    /// answer will have.
+    fn post(&self, action: Action) -> Result<(PathBuf, PathBuf), IpcError> {
+        if !self.request_dir.is_dir() || !self.response_dir.is_dir() {
+            return Err(IpcError::DirsMissing);
+        }
+        let id = Self::new_id();
+        let tmp = self.request_dir.join(format!(".req.{id}"));
+        let req = self.request_dir.join(format!("req.{id}"));
+        // Write the request body under umask 077 / mode 0600, then atomic rename.
+        write_request_atomic(&tmp, &req, action.as_str())?;
+        Ok((req, self.response_dir.join(format!("resp.{id}"))))
+    }
+
+    /// Take back the last renewal. True if it was still there to take: the helper
+    /// had not claimed it.
+    fn withdraw_renewal(&self) -> bool {
+        let renewal = self.renewal.take();
+        renewal.is_some_and(|req| std::fs::remove_file(req).is_ok())
+    }
+
     /// High-entropy request id. Charset is a subset of `[A-Za-z0-9_.-]` so it
     /// passes the helper's id guard (and our own response-id guard).
     fn new_id() -> String {
@@ -232,18 +273,21 @@ fn rand_u64() -> u64 {
 }
 
 impl HelperClient for MacHelperClient {
-    fn request(&self, action: Action) -> Result<Response, IpcError> {
-        if !self.request_dir.is_dir() || !self.response_dir.is_dir() {
-            return Err(IpcError::DirsMissing);
+    fn renew(&self) -> Result<(), IpcError> {
+        let never_taken = self.withdraw_renewal();
+        let (req, _) = self.post(Action::Engage)?;
+        self.renewal.set(Some(req));
+        if never_taken {
+            return Err(IpcError::Timeout);
         }
+        Ok(())
+    }
 
-        let id = Self::new_id();
-        let tmp = self.request_dir.join(format!(".req.{id}"));
-        let req = self.request_dir.join(format!("req.{id}"));
-        let resp = self.response_dir.join(format!("resp.{id}"));
-
-        // Write the request body under umask 077 / mode 0600, then atomic rename.
-        write_request_atomic(&tmp, &req, action.as_str())?;
+    fn request(&self, action: Action) -> Result<Response, IpcError> {
+        // A renewal served after a release would take the hold again. One that is
+        // already claimed is served before the helper looks for this request.
+        self.withdraw_renewal();
+        let (req, resp) = self.post(action)?;
 
         // Poll for the response within the wall-clock budget.
         let deadline = Instant::now() + Duration::from_secs(self.timeout_secs.max(1) as u64);
@@ -266,7 +310,6 @@ impl HelperClient for MacHelperClient {
                 // instead of polling out the whole timeout and blaming the helper.
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                     let _ = std::fs::remove_file(&req);
-                    let _ = std::fs::remove_file(&tmp);
                     return Err(IpcError::ResponseDirUnreadable(format!(
                         "cannot read {} (EACCES) — run 'vigil setup' or 'vigil doctor'",
                         self.response_dir.display()
@@ -278,7 +321,6 @@ impl HelperClient for MacHelperClient {
             }
             if Instant::now() >= deadline {
                 let _ = std::fs::remove_file(&req);
-                let _ = std::fs::remove_file(&tmp);
                 return Err(IpcError::Timeout);
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -469,6 +511,7 @@ mod tests {
             request_dir: req,
             response_dir: resp.clone(),
             timeout_secs: 5,
+            renewal: Cell::new(None),
         };
         let start = Instant::now();
         let err = client.request(Action::Engage).unwrap_err();
@@ -488,6 +531,77 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "EACCES must not poll out the timeout (took {elapsed:?})"
         );
+    }
+
+    /// A client whose helper is not there, and the names in its request dir.
+    fn client_without_a_helper(dir: &Path) -> (MacHelperClient, impl Fn() -> Vec<String> + use<>) {
+        let (request_dir, response_dir) = (dir.join("req"), dir.join("resp"));
+        std::fs::create_dir(&request_dir).unwrap();
+        std::fs::create_dir(&response_dir).unwrap();
+        let requests = {
+            let request_dir = request_dir.clone();
+            move || {
+                let entries = std::fs::read_dir(&request_dir).unwrap();
+                let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+                names.filter(|name| name.starts_with("req.")).collect()
+            }
+        };
+        let client = MacHelperClient {
+            request_dir,
+            response_dir,
+            timeout_secs: 1,
+            renewal: Cell::new(None),
+        };
+        (client, requests)
+    }
+
+    #[test]
+    fn a_renewal_is_posted_and_not_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, requests) = client_without_a_helper(dir.path());
+        client.renew().expect("nobody answers, and nobody waits");
+        let posted = requests();
+        assert_eq!(posted.len(), 1);
+        let body = std::fs::read_to_string(client.request_dir.join(&posted[0])).unwrap();
+        assert_eq!(body, "engage\n");
+
+        // The helper never took it: that is a failure, and the next one goes out.
+        assert!(matches!(client.renew(), Err(IpcError::Timeout)));
+        let next = requests();
+        assert_eq!(next.len(), 1, "never two at a time");
+        assert_ne!(next, posted);
+
+        // The helper took that one.
+        std::fs::remove_file(client.request_dir.join(&next[0])).unwrap();
+        client.renew().unwrap();
+        assert_eq!(requests().len(), 1);
+    }
+
+    #[test]
+    fn a_request_first_takes_back_the_renewal_before_it() {
+        for action in [Action::Engage, Action::Release, Action::Status] {
+            let dir = tempfile::tempdir().unwrap();
+            let (client, requests) = client_without_a_helper(dir.path());
+            let _ = client.renew();
+            let renewal = requests();
+            let response_dir = client.response_dir.clone();
+            let helper = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let seen = requests();
+                    if let Some(new) = seen.iter().find(|name| !renewal.contains(name)) {
+                        // Any answer ends the wait; this one is not root's.
+                        let answer = response_dir.join(new.replacen("req", "resp", 1));
+                        std::fs::write(answer, "").unwrap();
+                        return seen;
+                    }
+                    assert!(Instant::now() < deadline, "no request came");
+                    std::thread::yield_now();
+                }
+            });
+            let _ = client.request(action);
+            assert_eq!(helper.join().unwrap().len(), 1, "{action:?} is alone");
+        }
     }
 
     #[test]

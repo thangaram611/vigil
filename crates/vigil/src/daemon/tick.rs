@@ -8,6 +8,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::activity::AgentRow;
+use crate::helper::HOLD_LEASE;
 use crate::mode::Mode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,13 +316,18 @@ pub fn read(tick_file: &Path) -> Option<TickSnapshot> {
     parse(&std::fs::read_to_string(tick_file).ok()?)
 }
 
-/// How old a tick may grow before its daemon is taken for stopped. A tick is
-/// the wait and then the work, and the work can run long: a helper round trip
-/// has its own 10 s timeout, and a daemon starved of the CPU took 27 s over one
-/// tick (measured 2026-12-23, at background priority). A late tick is a busy
-/// Mac; a minute without one is a stopped daemon.
+/// How old a tick may grow before its daemon is taken for stopped. The menu then
+/// says that the Mac sleeps on its usual schedule, so the daemon's hold must be
+/// over: it can renew until the end of its wait, a tick after this one, and the
+/// hold lasts a [`HOLD_LEASE`] more. The 5 s are for the helper, which looks once
+/// a second and can be late.
+///
+/// That also leaves room for a tick whose work runs long: a helper round trip has
+/// its own 10 s timeout, and a daemon starved of the CPU took 27 s over one tick
+/// (measured 2026-12-23, at background priority).
 pub fn stale_after(tick_secs: i64) -> i64 {
-    (tick_secs.saturating_mul(2).saturating_add(5)).max(60)
+    let hold_over = tick_secs.saturating_add(HOLD_LEASE.as_secs() as i64 + 5);
+    (tick_secs.saturating_mul(2).saturating_add(5)).max(hold_over)
 }
 
 /// Whether the daemon behind `t` is taken for stopped: awake for longer than
@@ -466,10 +472,28 @@ mod tests {
     }
 
     #[test]
-    fn stale_after_scales_and_has_floor() {
+    fn stale_after_follows_the_tick_and_the_lease() {
+        assert_eq!(stale_after(1), 56);
         assert_eq!(stale_after(5), 60);
-        assert_eq!(stale_after(1), 60);
-        assert_eq!(stale_after(40), 85);
+        assert_eq!(stale_after(40), 95);
+        assert_eq!(stale_after(60), 125);
+    }
+
+    /// Past `stale_after` the menu says the Mac sleeps on its usual schedule.
+    /// With the daemon gone that is true once the helper has ended its hold.
+    #[test]
+    fn a_dead_daemons_hold_is_over_when_its_tick_is_stale() {
+        // `vigil-root-helper --serve` looks once a second.
+        const POLL: i64 = 1;
+        let lease = i64::try_from(HOLD_LEASE.as_secs()).unwrap();
+        for tick in [1, 5, 15, 27, 40, 60, 3600] {
+            // The last thing a daemon can do is renew at the end of its wait. The
+            // helper takes that a poll later, and sees the lease over a poll late.
+            let renewed = tick + POLL;
+            let over = renewed + lease + POLL;
+            let stale = stale_after(tick);
+            assert!(over <= stale, "tick {tick}s: over {over}s, stale {stale}s");
+        }
     }
 
     #[test]

@@ -252,6 +252,12 @@ impl LoadProbe for RealLoadProbe {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct HelperInspection {
     pub binary_valid: bool,
+    /// How long the installed binary keeps a hold nobody renews. `None` when it
+    /// is not valid, or predates the lease and holds until it is told to stop.
+    pub hold_lease_secs: Option<u64>,
+    /// When the installed binary was put there. A running helper that started
+    /// earlier (`process_start`) is not that binary.
+    pub binary_modified: Option<i64>,
     pub launchdaemon_valid: bool,
     pub launchd_loaded: bool,
     pub process_pid: Option<u32>,
@@ -552,6 +558,28 @@ pub(crate) fn collect_activity_readonly(
     (activity, state)
 }
 
+/// Ask the root helper binary for its lease. It answers before its root gate and
+/// touches nothing; one from before the lease rejects the flag and prints no
+/// number.
+fn ask_hold_lease(root_helper: &Path) -> Option<u64> {
+    let answer = std::process::Command::new(root_helper)
+        .arg("--hold-lease-secs")
+        .env_clear()
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&answer.stdout).trim().parse().ok()
+}
+
+/// The pid of the root helper that launchd runs. Of a root process this user can
+/// read the path, but not the arguments; its own run of the same binary is a
+/// question like [`ask_hold_lease`].
+fn running_helper(root_helper: &str, records: &[ProcRecord]) -> Option<u32> {
+    records
+        .iter()
+        .find(|r| r.exe == root_helper && !r.same_user)
+        .map(|r| r.pid)
+}
+
 fn inspect_helper(cfg: &VigilConfig, records: &[ProcRecord]) -> HelperInspection {
     use std::os::unix::fs::MetadataExt;
     let valid_file = |path: &Path, executable: bool| {
@@ -566,12 +594,7 @@ fn inspect_helper(cfg: &VigilConfig, records: &[ProcRecord]) -> HelperInspection
         std::fs::symlink_metadata(path)
             .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o777 == mode)
     };
-    let identity = records.iter().find(|r| {
-        r.exe == cfg.root_helper
-            && r.start_time > 0
-            && !r.zombie
-            && r.cmdline.split_whitespace().any(|arg| arg == "--serve")
-    });
+    let process_pid = running_helper(&cfg.root_helper, records);
     let target = format!("system/{}", crate::service::HELPER_LABEL);
     let loaded = std::process::Command::new("launchctl")
         .args(["print", &target])
@@ -579,8 +602,13 @@ fn inspect_helper(cfg: &VigilConfig, records: &[ProcRecord]) -> HelperInspection
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
+    let binary_valid = valid_file(Path::new(&cfg.root_helper), true);
     HelperInspection {
-        binary_valid: valid_file(Path::new(&cfg.root_helper), true),
+        binary_valid,
+        hold_lease_secs: binary_valid
+            .then(|| ask_hold_lease(Path::new(&cfg.root_helper)))
+            .flatten(),
+        binary_modified: file_mtime_secs(Path::new(&cfg.root_helper)),
         launchdaemon_valid: valid_file(
             Path::new(&format!(
                 "/Library/LaunchDaemons/{}.plist",
@@ -589,8 +617,8 @@ fn inspect_helper(cfg: &VigilConfig, records: &[ProcRecord]) -> HelperInspection
             false,
         ),
         launchd_loaded: loaded,
-        process_pid: identity.map(|r| r.pid),
-        process_start: identity.map(|r| r.start_time),
+        process_pid,
+        process_start: process_pid.and_then(ProcScanner::start_of_any_user),
         ipc_permissions_valid: valid_dir(&cfg.power_request_dir, crate::config::get_uid(), 0o700)
             && valid_dir(&cfg.power_response_dir, 0, 0o755),
         responsiveness: "unchecked",

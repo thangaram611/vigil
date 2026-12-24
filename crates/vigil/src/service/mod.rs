@@ -429,6 +429,14 @@ pub fn render_newsyslog(cfg: &VigilConfig) -> Result<String, ServiceError> {
         "{}               {}:staff 644   5      1024  *     GZ\n",
         cfg.log_file, user
     ));
+    s.push_str("#\n");
+    s.push_str("# The root helper's log, by the same rule. It too is reopened on every line, so\n");
+    s.push_str("# no process gets a signal (N). A name cannot have a space in it here, but a\n");
+    s.push_str("# pattern (G) can stand for one: `?`.\n");
+    s.push_str(&format!(
+        "{}               root:wheel 600   5      1024  *     GNZ\n",
+        cfg.power_log_file.replace(' ', "?")
+    ));
     Ok(s)
 }
 
