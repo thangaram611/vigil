@@ -374,33 +374,56 @@ fn the_hold_lease_is_what_the_root_helper_answers() {
 // ── whether the root helper answers ───────────────────────────────────────────
 
 #[test]
-fn responsiveness_follows_the_hold_and_the_last_answer() {
+fn responsiveness_follows_the_hold_the_last_answer_and_a_request_that_waits() {
     use Responsiveness::{Ok, Silent, Unchecked};
-    let awake = 86_400;
     let limit = SILENT_AFTER;
-    for (label, held, answer_age, awake, want) in [
-        ("a recent answer", true, Some(6), awake, Ok),
-        ("a hold just taken: its answer", true, Some(0), awake, Ok),
-        ("the limit", true, Some(limit), awake, Ok),
-        ("past the limit", true, Some(limit + 1), awake, Silent),
-        ("no answer at all", true, None, awake, Silent),
+    for (label, held, answer_age, asked, want) in [
+        ("a recent answer", true, Some(6), false, Ok),
+        ("a hold just taken: its answer", true, Some(0), false, Ok),
+        (
+            "the next renewal waits its second",
+            true,
+            Some(15),
+            true,
+            Ok,
+        ),
+        ("the limit", true, Some(limit), true, Ok),
+        (
+            "past the limit, a renewal waits",
+            true,
+            Some(limit + 1),
+            true,
+            Silent,
+        ),
+        (
+            "no answer at all, a renewal waits",
+            true,
+            None,
+            true,
+            Silent,
+        ),
+        // Nobody asked: after a wake, or while a tick's work runs long.
+        (
+            "past the limit, nothing asked",
+            true,
+            Some(limit + 1),
+            false,
+            Unchecked,
+        ),
+        ("answers swept, nothing asked", true, None, false, Unchecked),
         (
             "no hold, a leftover answer",
             false,
             Some(6),
-            awake,
+            false,
             Unchecked,
         ),
-        ("no hold, an old answer", false, Some(299), awake, Unchecked),
-        ("no hold, no answer", false, None, awake, Unchecked),
-        // The answers are from before the sleep, or already swept.
-        ("just woke, slept 2 h", true, Some(7200), 3, Unchecked),
-        ("just woke, answers swept", true, None, limit, Unchecked),
-        ("awake past the limit", true, Some(7200), limit + 1, Silent),
-        ("the same, swept", true, None, limit + 1, Silent),
-        ("answered since the wake", true, Some(1), 3, Ok),
+        ("no hold, an old answer", false, Some(299), false, Unchecked),
+        ("no hold, no answer", false, None, false, Unchecked),
+        // Someone else's request, a release say, is no renewal of a hold.
+        ("no hold, a request waits", false, None, true, Unchecked),
     ] {
-        assert_eq!(responsiveness(held, answer_age, awake), want, "{label}");
+        assert_eq!(responsiveness(held, answer_age, asked), want, "{label}");
     }
 }
 
@@ -422,7 +445,8 @@ fn one_lost_renewal_is_not_silence_and_two_are_before_the_lease_ends() {
 fn the_last_answer_is_the_newest_by_name_and_lstat_alone() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    assert_eq!(last_answer(&dir.path().join("absent")), None);
+    let last = |dir: &Path| last_answer(dir, FIXED_NOW);
+    assert_eq!(last(&dir.path().join("absent")), None);
     let write = |name: &str, at: i64| {
         let path = dir.path().join(name);
         std::fs::write(&path, "status=ok\n").unwrap();
@@ -432,11 +456,31 @@ fn the_last_answer_is_the_newest_by_name_and_lstat_alone() {
     };
     write(".resp.4.99", FIXED_NOW + 9); // still being written
     write("seed", FIXED_NOW + 9);
-    assert_eq!(last_answer(dir.path()), None);
+    assert_eq!(last(dir.path()), None);
     write("resp.1", FIXED_NOW - 20);
     write("resp.2", FIXED_NOW - 5);
     write("resp.3", FIXED_NOW - 35);
-    assert_eq!(last_answer(dir.path()), Some(FIXED_NOW - 5));
+    assert_eq!(last(dir.path()), Some(FIXED_NOW - 5));
+    // Written while this ran: just now.
+    write("resp.4", FIXED_NOW + 3);
+    assert_eq!(last(dir.path()), Some(FIXED_NOW + 3));
+    // From before the clock was set back: it says nothing, and must not pass for
+    // an answer until its time comes.
+    write("resp.5", FIXED_NOW + 3600);
+    assert_eq!(last(dir.path()), Some(FIXED_NOW + 3));
+}
+
+#[test]
+fn a_request_that_waits_is_one_the_helper_has_not_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!request_waits(&dir.path().join("absent")));
+    assert!(!request_waits(dir.path()));
+    // Still being written, and not a request.
+    std::fs::write(dir.path().join(".req.9"), "engage\n").unwrap();
+    std::fs::write(dir.path().join("seed"), "").unwrap();
+    assert!(!request_waits(dir.path()));
+    std::fs::write(dir.path().join("req.9"), "engage\n").unwrap();
+    assert!(request_waits(dir.path()));
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────

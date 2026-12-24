@@ -599,43 +599,75 @@ impl Drop for StandInDaemon {
 }
 
 /// While the daemon holds, the answers the root helper left say whether it still
-/// answers. Without a hold, or with a tick that is not the running daemon's,
-/// nobody asks it, and an old answer says nothing.
+/// answers, and a renewal it has not taken says that it was asked. Without a hold,
+/// or with a tick that is not the running daemon's, nobody asks it, and an old
+/// answer says nothing.
 #[test]
 fn responsiveness_is_read_from_the_answers_to_a_hold() {
     use vigil::daemon::tick::{self, TickSnapshot};
     let sbx = Sandbox::new("answers");
-    let answers = format!("root/helper/responses/{}", vigil::config::get_uid());
-    let answers = sbx.root.join(answers);
+    let uid = vigil::config::get_uid();
+    let answers = sbx.root.join(format!("root/helper/responses/{uid}"));
+    let requests = sbx.root.join(format!("root/helper/requests/{uid}"));
     std::fs::create_dir_all(&answers).unwrap();
+    std::fs::create_dir_all(&requests).unwrap();
     let daemon = StandInDaemon::start(&sbx);
     let started = vigil::procscan::ProcScanner::process_start(daemon.0.id()).unwrap();
-    let now = chrono::Utc::now().timestamp();
-    // In the future is just now, however slow the Mac that runs this test is.
-    let (just_now, long_ago) = (now + 3600, now - 1000);
-    for (label, engaged, daemon_start, answered, want) in [
-        ("nothing answered", true, started, None, "silent"),
-        ("just answered", true, started, Some(just_now), "ok"),
-        ("no hold", false, started, Some(just_now), "unchecked"),
+    let now = || chrono::Utc::now().timestamp();
+    // A tick from the future is fresh, however slow the Mac that runs this test is.
+    let ticked = now() + 3600;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Answered {
+        Never,
+        JustNow,
+        LongAgo,
+    }
+    use Answered::{JustNow, LongAgo, Never};
+    for (label, engaged, daemon_start, answered, asked, want) in [
+        ("nothing answered", true, started, Never, true, "silent"),
+        ("just answered", true, started, JustNow, true, "ok"),
+        ("no hold", false, started, JustNow, true, "unchecked"),
         (
             "another daemon's tick",
             true,
             started - 1,
-            Some(just_now),
+            JustNow,
+            true,
+            "unchecked",
+        ),
+        (
+            "answered long ago, and nothing asked since",
+            true,
+            started,
+            LongAgo,
+            false,
             "unchecked",
         ),
         // Last: the text below is about this one.
-        ("answered long ago", true, started, Some(long_ago), "silent"),
+        ("answered long ago", true, started, LongAgo, true, "silent"),
     ] {
         let tick = TickSnapshot {
             pid: daemon.0.id(),
             daemon_start: Some(daemon_start),
-            updated_at: just_now,
+            updated_at: ticked,
             engaged,
             ..Default::default()
         };
         tick::write_tick(&sbx.state_dir().join("daemon.tick"), &tick).unwrap();
-        if let Some(at) = answered {
+        let request = requests.join("req.1");
+        if asked {
+            std::fs::write(&request, "engage\n").unwrap();
+        } else {
+            let _ = std::fs::remove_file(&request);
+        }
+        // A little ahead, so that it is recent even if `vigil` starts late; far
+        // ahead it would be a leftover of a clock set back, and no answer.
+        let at = match answered {
+            Never => None,
+            JustNow => Some(now() + 20),
+            LongAgo => Some(now() - 1000),
+        };
+        if let Some(at) = at {
             let at = std::time::Duration::from_secs(at.try_into().unwrap());
             let answer = std::fs::File::create(answers.join("resp.1")).unwrap();
             answer.set_modified(std::time::UNIX_EPOCH + at).unwrap();
@@ -646,9 +678,9 @@ fn responsiveness_is_read_from_the_answers_to_a_hold() {
         assert_eq!(helper["responsiveness"], want, "{label}: {out}");
         let age = helper["last_answer_age_secs"].as_i64();
         match answered {
-            None => assert_eq!(age, None, "{label}"),
-            Some(at) if at == just_now => assert_eq!(age, Some(0), "{label}"),
-            Some(_) => assert!(age >= Some(1000), "{label}: {age:?}"),
+            Never => assert_eq!(age, None, "{label}"),
+            JustNow => assert!(age.is_some_and(|age| age < 1000), "{label}: {age:?}"),
+            LongAgo => assert!(age >= Some(1000), "{label}: {age:?}"),
         }
     }
 

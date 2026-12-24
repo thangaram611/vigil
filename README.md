@@ -362,8 +362,8 @@ provider/state files and launchd state without writing, GC or helper requests.
 Helper installation and IPC permissions are checked. Whether the helper responds is
 read from the answers it leaves: the daemon asks it every 15 seconds, only while a
 hold is on. Responsiveness is **ok** with the age of the last answer; **silent**
-after 35 seconds without one, which is a warning; or **unchecked** when no hold is
-on, which is not. `doctor` and `doctor --power` exit 0 when required static checks
+after 35 seconds without one while a request waits, which is a warning; or
+**unchecked** when nobody is asking, which is not. `doctor` and `doctor --power` exit 0 when required static checks
 pass; concrete installation faults remain errors. Status JSON separates fresh
 `activity` from `cached_policy`, including cache age and daemon identity, so an old
 policy is never a fresh session count.

@@ -249,11 +249,10 @@ impl LoadProbe for RealLoadProbe {
     }
 }
 
-/// How long the root helper may leave a hold unanswered before it is silent: two
-/// renewals in a row. The 5 s are for the helper, which looks once a second and can
-/// be late, and for a tick's work, which holds up the next renewal: with none lost
-/// that work may take 19 s. Shorter than [`HOLD_LEASE`](crate::helper::HOLD_LEASE),
-/// so it is said before the helper would let go.
+/// How old the root helper's last answer may be while it still counts as
+/// answering: two renewals in a row. The 5 s are for the helper, which looks once
+/// a second and can be late. Shorter than [`HOLD_LEASE`](crate::helper::HOLD_LEASE),
+/// so silence is said before the helper would let go.
 const SILENT_AFTER: i64 = 2 * RENEW_EVERY.as_secs() as i64 + 5;
 
 /// Whether the root helper answers, as far as reading can tell.
@@ -262,19 +261,19 @@ const SILENT_AFTER: i64 = 2 * RENEW_EVERY.as_secs() as i64 + 5;
 pub enum Responsiveness {
     Ok,
     Silent,
-    /// Nobody has asked, or not since the Mac woke: the daemon asks only while it
-    /// holds.
+    /// Nobody is asking: the daemon asks only while it holds, and not while the
+    /// Mac sleeps or a tick's work runs long.
     Unchecked,
 }
 
 /// Judge the root helper by the age of its last answer. `held` is what the daemon
-/// says, `awake_secs` how long ago the Mac last woke: the daemon cannot ask while
-/// the Mac sleeps, so after a wake it gets the same time again.
-fn responsiveness(held: bool, answer_age: Option<i64>, awake_secs: i64) -> Responsiveness {
-    let recent = |secs: i64| secs <= SILENT_AFTER;
-    if held && answer_age.is_some_and(recent) {
+/// says. `asked` is a request that waits: an old answer alone may be the daemon's
+/// doing, which asks nothing while the Mac sleeps or it is busy, but a renewal
+/// that the helper has not taken is the helper's.
+fn responsiveness(held: bool, answer_age: Option<i64>, asked: bool) -> Responsiveness {
+    if held && answer_age.is_some_and(|secs| secs <= SILENT_AFTER) {
         Responsiveness::Ok
-    } else if held && !recent(awake_secs) {
+    } else if held && asked {
         Responsiveness::Silent
     } else {
         Responsiveness::Unchecked
@@ -503,7 +502,7 @@ impl CheckEngine {
         let held = scan_state == DaemonScanState::Fresh
             && cached_policy_identity_matches
             && tick.as_ref().is_some_and(|t| t.engaged);
-        let power_helper = inspect_helper(cfg, &records, held, now, woke_at);
+        let power_helper = inspect_helper(cfg, &records, held, now);
 
         // 19/20. power_assertions tri-state.
         let assertions_raw = assertions::read_assertions_raw();
@@ -640,8 +639,10 @@ fn running_helper(root_helper: &str, records: &[ProcRecord]) -> Option<u32> {
 }
 
 /// When the root helper last answered: the mtime of its newest `resp.<id>`, which
-/// only root can put there. Names and lstat only; no answer is opened.
-fn last_answer(response_dir: &Path) -> Option<i64> {
+/// only root can put there. Names and lstat only; no answer is opened. One dated
+/// well after `now` is from before the clock was set back, and is no answer: the
+/// helper keeps it until its time comes, and it would pass for one until then.
+fn last_answer(response_dir: &Path, now: i64) -> Option<i64> {
     use std::os::unix::fs::MetadataExt;
     std::fs::read_dir(response_dir)
         .ok()?
@@ -649,7 +650,19 @@ fn last_answer(response_dir: &Path) -> Option<i64> {
         .filter(|entry| entry.file_name().as_encoded_bytes().starts_with(b"resp."))
         .filter_map(|entry| entry.metadata().ok())
         .map(|m| m.mtime())
+        .filter(|at| at - now <= SILENT_AFTER)
         .max()
+}
+
+/// True if a request waits in the queue: a `req.<id>` that the helper has not
+/// taken. It looks once a second, and the daemon takes back a renewal it posted
+/// 15 s ago before it posts the next. Names only.
+fn request_waits(request_dir: &Path) -> bool {
+    std::fs::read_dir(request_dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().as_encoded_bytes().starts_with(b"req."))
+    })
 }
 
 fn inspect_helper(
@@ -657,7 +670,6 @@ fn inspect_helper(
     records: &[ProcRecord],
     held: bool,
     now: i64,
-    woke_at: i64,
 ) -> HelperInspection {
     use std::os::unix::fs::MetadataExt;
     let valid_file = |path: &Path, executable: bool| {
@@ -682,7 +694,8 @@ fn inspect_helper(
         .is_ok_and(|s| s.success());
     let binary_valid = valid_file(Path::new(&cfg.root_helper), true);
     let last_answer_age_secs =
-        last_answer(Path::new(&cfg.power_response_dir)).map(|at| (now - at).max(0));
+        last_answer(Path::new(&cfg.power_response_dir), now).map(|at| (now - at).max(0));
+    let asked = request_waits(Path::new(&cfg.power_request_dir));
     HelperInspection {
         binary_valid,
         hold_lease_secs: binary_valid
@@ -701,7 +714,7 @@ fn inspect_helper(
         process_start: process_pid.and_then(ProcScanner::start_of_any_user),
         ipc_permissions_valid: valid_dir(&cfg.power_request_dir, crate::config::get_uid(), 0o700)
             && valid_dir(&cfg.power_response_dir, 0, 0o755),
-        responsiveness: responsiveness(held, last_answer_age_secs, now - woke_at),
+        responsiveness: responsiveness(held, last_answer_age_secs, asked),
         last_answer_age_secs,
     }
 }

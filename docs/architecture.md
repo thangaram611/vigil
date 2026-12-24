@@ -358,23 +358,27 @@ The helper view validates static installation/IPC permissions and reads launchd
 and the pid and start time of the helper that runs. Presence does not verify a
 responsive helper, and asking it would write a request. But the daemon asks while
 it holds, every 15 s, and each answer is a `resp.<id>` that only root can create:
-the mtime of the newest one is when the helper last answered. Diagnostics list the
-response directory and `lstat` it; they open no answer. "A hold is on" is what the
-daemon's tick says, under the same rule as the summary: fresh, and provably the
-running daemon's.
+the mtime of the newest one is when the helper last answered. A renewal that it
+has not taken is still a `req.<id>` in the request directory. Diagnostics list
+both directories and `lstat` the answers; they open none. "A hold is on" is what
+the daemon's tick says, under the same rule as the summary: fresh, and provably
+the running daemon's.
 
 | Situation | Responsiveness | Warning |
 | --- | --- | --- |
 | hold on, last answer at most 35 s old | **ok** | no |
-| hold on, no answer for longer: two renewals in a row, before the 50 s lease ends | **silent** | yes |
-| no hold on, or a tick that cannot be trusted | **unchecked** | no |
+| hold on, no answer for longer (two renewals in a row, before the 50 s lease ends), and a renewal waits | **silent** | yes |
+| no hold on, a tick that cannot be trusted, or nothing asked | **unchecked** | no |
 
-The daemon cannot ask while the Mac sleeps, so for 35 s after a wake a missing
-answer is **unchecked**, not **silent**. The words are the same in
-`power_helper.responsiveness` of the JSON, with the age in `last_answer_age_secs`.
-Warnings leave the exit code at 0. Concrete missing/invalid installation remains an
-error. `status` always exits 0 except for invalid usage. Operational power paths
-retain the separate helper IPC contract.
+An old answer alone is not silence. The daemon asks nothing while the Mac sleeps
+or while a tick's work runs long, and then no renewal waits: the row is
+**unchecked**, and the daemon's own row says if it has stopped. An answer dated
+more than 35 s ahead is left over from before the clock was set back, and counts
+for nothing. The words are the same in `power_helper.responsiveness` of the JSON,
+with the age in `last_answer_age_secs`. Warnings leave the exit code at 0.
+Concrete missing/invalid installation remains an error. `status` always exits 0
+except for invalid usage. Operational power paths retain the separate helper IPC
+contract.
 
 ## Why a root helper instead of runtime sudo
 
