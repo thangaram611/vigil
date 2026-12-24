@@ -6,6 +6,18 @@ The sections below 0.1.0 are history at a high level, from before Vigil had
 releases. Per-commit detail lives in `git log`; scope lives in
 [`ROADMAP.md`](./ROADMAP.md).
 
+## 0.1.2 — 2026-12-24
+
+- **The notice's first row is its action.** The menu's notice was three rows: a
+  headline with a symbol ("An update is ready"), a line of explanation, and the
+  action ("Finish the update…"). SwiftBar lights up every row that has a
+  colour, so the headline looked like the thing to click, and did nothing. Now
+  the row with the symbol is the action, and one grey line below it says why.
+  The same for `Removed` and "Uninstall…". Found on the first real upgrade,
+  0.1.0 to 0.1.1, which otherwise went as designed: the menu said nothing
+  while Homebrew built, said `Update` once the new command was linked, and
+  `vigil setup` from the menu finished it.
+
 ## 0.1.1 — 2026-12-24
 
 Nothing Vigil does has changed. This release exists to take the upgrade for
