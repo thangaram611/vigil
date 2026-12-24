@@ -329,7 +329,7 @@ vigil lock doctor --prompt
 
 The unlock chord is ordered: `ctrl+l+alt` is not the same as `ctrl+alt+l`. It must contain at least three keys and may mix modifiers and regular keys. The overlay shows a generic "Press your unlock chord to continue" hint and never displays the literal combo.
 
-`vigil lock` needs **Accessibility**, and macOS gives it to the app that starts it, not to Vigil: switch on your terminal, or SwiftBar, in System Settings → Privacy & Security. On the Mac this was measured on (macOS 27.2), nothing holds an **Input Monitoring** grant and `vigil lock doctor` passes; grant that too if it reports `listen_event_access: false`. Run `vigil lock doctor` before arming.
+`vigil lock` needs the **Accessibility** grant, and macOS gives it to the app that starts it, not to Vigil: switch on your terminal, or SwiftBar, in System Settings → Privacy & Security → **Device Control and Data Access**. That is what macOS 27 calls the list; earlier versions call it Accessibility. On the Mac this was measured on (macOS 27.2), nothing holds an **Input Monitoring** grant and `vigil lock doctor` passes; grant that too if it reports `listen_event_access: false`. Run `vigil lock doctor` before arming.
 
 Recovery command:
 

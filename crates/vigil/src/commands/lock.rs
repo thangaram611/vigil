@@ -313,7 +313,12 @@ fn lock_doctor(cfg: &VigilConfig, args: Vec<OsString>) -> i32 {
         anstream::println!(
             "Switch on the app you start vigil lock from: your terminal, or SwiftBar."
         );
-        anstream::println!("  System Settings > Privacy & Security > Accessibility");
+        // macOS 27 renamed the list: its own strings give the Accessibility
+        // service the title below (read on 27.2, 2026-12-24).
+        anstream::println!(
+            "  System Settings > Privacy & Security > Device Control and Data Access"
+        );
+        anstream::println!("    (named Accessibility on earlier macOS)");
         anstream::println!("  System Settings > Privacy & Security > Input Monitoring");
         anstream::println!();
     }

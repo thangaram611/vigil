@@ -194,13 +194,13 @@ fn event_tap_run_mode() -> Option<&'static CFRunLoopMode> {
 
 /// Event-tap location. We deliberately use the **HID** tap, not the session
 /// tap. The phase-4 plan originally specified `Session` on the theory that HID
-/// is root-only, but the installed helper holds Input-Monitoring + Accessibility
-/// TCC grants, under which a non-root user helper *can* create a HID tap. HID
-/// filters at the earliest CoreGraphics insertion point, which is required to
-/// swallow *all* hardware input during the freeze; a session tap can miss
-/// lower-level synthetic/HID paths. The HID choice is the shipped, working
-/// behavior (commit "Use HID event tap for vigil lock") and supersedes the
-/// stale phase-4 spec text.
+/// is root-only, but under the Accessibility grant of the app that starts the
+/// helper (it has no privacy record of its own), a non-root user helper *can*
+/// create a HID tap. HID filters at the earliest CoreGraphics insertion point,
+/// which is required to swallow *all* hardware input during the freeze; a
+/// session tap can miss lower-level synthetic/HID paths. The HID choice is the
+/// shipped, working behavior (commit "Use HID event tap for vigil lock") and
+/// supersedes the stale phase-4 spec text.
 fn lock_event_tap_location() -> CGEventTapLocation {
     CGEventTapLocation::HIDEventTap
 }

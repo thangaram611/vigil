@@ -62,6 +62,8 @@ helper, which has no privacy record of its own (measured 2026-12-24, macOS
 27.2):
 
 - Accessibility / assistive access. With it the listen-event check passes too.
+  System Settings lists it under Privacy & Security as "Device Control and Data
+  Access" on macOS 27, and as "Accessibility" before.
 - Input Monitoring / listen event access, where that check still fails.
 
 `vigil lock doctor` verifies those grants and also creates/enables a short-lived
