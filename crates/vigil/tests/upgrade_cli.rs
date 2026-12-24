@@ -35,19 +35,20 @@ outdated)
     ;;
 upgrade)
     echo "brew says upgrade"
-    # As Homebrew does it: the link goes for as long as it builds. A keg that
-    # was not linked stays so, and only `opt` leads to the new one.
+    # As Homebrew does it (7.0.22): the link in `bin` goes for as long as it
+    # builds, and `opt` stays. Then `opt` leads to the new keg, and `bin` does
+    # if the old keg was linked. The old keg goes unless cleanup is off.
     test -e "$root/unlinked" || rm "$link"
     if test -e "$root/build-fails"; then
-        ln -s "$cellar/1/libexec/bin/vigil" "$link"
+        ln -s "$cellar/1/bin/vigil" "$link"
         exit 1
     fi
-    mkdir -p "$cellar/2/libexec" "$cellar/2/bin" "$root/prefix/opt"
+    mkdir -p "$cellar/2/libexec" "$cellar/2/bin"
     cp -R "$root/built" "$cellar/2/libexec/bin"
     ln -s ../libexec/bin/vigil "$cellar/2/bin/vigil"
     ln -sfn "$cellar/2" "$root/prefix/opt/vigil"
-    test -e "$root/unlinked" || ln -s "$cellar/2/libexec/bin/vigil" "$link"
-    rm -r "$cellar/1"
+    test -e "$root/unlinked" || ln -s "$cellar/2/bin/vigil" "$link"
+    test -e "$root/no-cleanup" || rm -r "$cellar/1"
     ;;
 *) exit 99 ;;
 esac
@@ -89,14 +90,21 @@ impl Mac {
         // `installed-from` holds the real directory, and `/var` is a link.
         let root = dir.path().canonicalize().unwrap();
         let mac = Mac { _dir: dir, root };
-        for folder in ["home", "stub-bin", "prefix/bin", "install/bin", "root/bin"] {
+        for folder in [
+            "home",
+            "stub-bin",
+            "prefix/bin",
+            "prefix/opt",
+            "install/bin",
+            "root/bin",
+        ] {
             std::fs::create_dir_all(mac.path(folder)).unwrap();
         }
         mac.script("prefix/bin/brew", BREW);
         mac.script("stub-bin/sudo", SUDO);
         mac.package("built", "2");
-        mac.package("prefix/Cellar/vigil/1/libexec/bin", "1");
-        mac.link_to("prefix/Cellar/vigil/1/libexec/bin");
+        mac.keg("1");
+        mac.link_to("1");
         // What `setup` leaves: the staged helper, the one that runs, the record.
         std::fs::write(mac.path("install/bin/vigil-root-helper"), "helper 1").unwrap();
         std::fs::write(mac.path("root/bin/vigil-root-helper"), "helper 1").unwrap();
@@ -128,10 +136,26 @@ impl Mac {
         }
     }
 
-    fn link_to(&self, keg: &str) {
-        let link = self.path("prefix/bin/vigil");
-        let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(self.path(keg).join("vigil"), link).unwrap();
+    /// The keg of `version`, as Homebrew lays it out.
+    fn keg(&self, version: &str) {
+        let keg = format!("prefix/Cellar/vigil/{version}");
+        self.package(&format!("{keg}/libexec/bin"), version);
+        std::fs::create_dir_all(self.path(&keg).join("bin")).unwrap();
+        let vigil = self.path(&keg).join("bin/vigil");
+        std::os::unix::fs::symlink("../libexec/bin/vigil", vigil).unwrap();
+    }
+
+    /// Homebrew's two links to the keg of `version`: `bin/vigil`, and `opt/vigil`.
+    fn link_to(&self, version: &str) {
+        use std::os::unix::fs::symlink;
+        let keg = self.path("prefix/Cellar/vigil").join(version);
+        for (link, to) in [
+            ("prefix/bin/vigil", keg.join("bin/vigil")),
+            ("prefix/opt/vigil", keg),
+        ] {
+            let _ = std::fs::remove_file(self.path(link));
+            symlink(to, self.path(link)).unwrap();
+        }
     }
 
     fn record(&self, vigil: &str, dir: &str) {
@@ -157,7 +181,7 @@ impl Mac {
     }
 
     /// Something the scripts look for: `newer`, `update-fails`, `outdated-fails`,
-    /// `build-fails`, `unlinked`, `sudo-refuses`.
+    /// `build-fails`, `unlinked`, `no-cleanup`, `sudo-refuses`.
     fn given(&self, what: &str) {
         std::fs::write(self.path(what), "").unwrap();
     }
@@ -270,8 +294,8 @@ fn nothing_newer_and_a_current_copy_is_the_end_of_it() {
 fn a_copy_behind_the_package_goes_straight_to_setup() {
     // `brew upgrade` was run by hand: the link leads to another keg now.
     let upgraded = Mac::new();
-    upgraded.package("prefix/Cellar/vigil/2/libexec/bin", "2");
-    upgraded.link_to("prefix/Cellar/vigil/2/libexec/bin");
+    upgraded.keg("2");
+    upgraded.link_to("2");
     let ran = upgraded.upgrade();
     assert_eq!(ran.code, Some(0), "{}", ran.err);
     // `setup` asks for the password itself.
@@ -394,13 +418,29 @@ fn an_unlinked_package_is_set_up_from_its_own_keg_and_no_stranger_is_run() {
     assert_eq!(mac.pid(), ran.pid);
 }
 
+/// The same with cleanup switched off, and a link made by hand to the old keg,
+/// which stays: the new one is set up.
+#[test]
+fn an_old_keg_that_stays_is_not_the_one_set_up() {
+    let mac = Mac::new();
+    mac.given("newer");
+    mac.given("unlinked");
+    mac.given("no-cleanup");
+    let ran = mac.upgrade();
+    assert_eq!(ran.code, Some(0), "{}", ran.err);
+    assert!(mac.path("prefix/Cellar/vigil/1").is_dir());
+    assert_eq!(mac.calls().last().unwrap(), "vigil 2: setup");
+}
+
 #[test]
 fn a_setup_that_cannot_be_started_is_named() {
     let mac = Mac::new();
     mac.never_set_up();
     let vigil = mac.put_real_vigil("prefix/Cellar/vigil/1/libexec/bin/vigil");
-    // No link, and no `opt` either: this prefix never had one.
+    // A prefix that has lost its links. With them, this would run the binary
+    // under test as `setup`.
     std::fs::remove_file(mac.path("prefix/bin/vigil")).unwrap();
+    std::fs::remove_file(mac.path("prefix/opt/vigil")).unwrap();
     let ran = mac.run(&vigil, &["upgrade"]);
     assert_eq!(ran.code, Some(1));
     let run_this = format!(

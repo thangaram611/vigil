@@ -108,21 +108,12 @@ impl Homebrew {
         shown(self.brew(&["upgrade", &format!("{TAP}/vigil")]))
     }
 
-    /// The `vigil` of the keg Homebrew has now: its link in `bin`, or the one
-    /// in `opt` for a keg that is not linked. An upgrade leaves such a keg
-    /// unlinked (`upgrade/installer.rb`, `formula_installer.rb`, 7.0.22), and
-    /// whatever else is at `bin/vigil` then is not ours to run.
+    /// The `vigil` of the newest keg, by Homebrew's `opt` link. Every keg has
+    /// one, linked into `bin` or not, and an upgrade moves it to the keg it
+    /// built (`keg.rb`, `formula_installer.rb`, 7.0.22). `bin/vigil` may be
+    /// missing, an older keg's, or not Vigil at all.
     pub(crate) fn vigil(&self) -> PathBuf {
-        let link = self.prefix.join("bin/vigil");
-        let ours = vigil::origin::beside(&link)
-            .ok()
-            .and_then(|dir| Self::of(&dir))
-            .is_some_and(|brew| brew.prefix == self.prefix);
-        if ours {
-            link
-        } else {
-            self.prefix.join("opt/vigil/bin/vigil")
-        }
+        self.prefix.join("opt/vigil/bin/vigil")
     }
 
     /// Become `brew uninstall vigil`. This process may be the `vigil` in the

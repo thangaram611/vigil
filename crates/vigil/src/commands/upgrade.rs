@@ -61,8 +61,7 @@ pub fn run() -> ! {
 
     anstream::println!("vigil: installing the copy that runs (vigil setup)");
     // Become it: the upgrade may have deleted the file this process runs from,
-    // and the new version is the one that knows how it is installed. It is the
-    // `vigil` of Homebrew's keg, by whichever of its links leads there.
+    // and the new version is the one that knows how it is installed.
     let vigil = brew.vigil();
     let error = Command::new(&vigil).arg("setup").exec();
     let vigil = vigil.display();

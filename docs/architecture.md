@@ -372,10 +372,13 @@ the running daemon's.
 
 An old answer alone is not silence. The daemon asks nothing while the Mac sleeps
 or while a tick's work runs long, and then no renewal waits: the row is
-**unchecked**, and the daemon's own row says if it has stopped. An answer dated
-more than 35 s ahead is left over from before the clock was set back, and counts
-for nothing. The words are the same in `power_helper.responsiveness` of the JSON,
-with the age in `last_answer_age_secs`. Warnings leave the exit code at 0.
+**unchecked**, and the daemon's own row says if it has stopped. Reading has two
+limits. The first renewal after such a pause waits up to a second for the
+helper, and for that second the row reads **silent**. And an answer dated ahead
+of the clock is left over from before the clock was set back: more than 35 s
+ahead it counts for nothing, and less than that it passes for a fresh one. The
+words are the same in `power_helper.responsiveness` of the JSON, with the age in
+`last_answer_age_secs`. Warnings leave the exit code at 0.
 Concrete missing/invalid installation remains an error. `status` always exits 0
 except for invalid usage. Operational power paths retain the separate helper IPC
 contract.
@@ -658,16 +661,17 @@ Then, in this order:
    account may use it, so there is no quieter check.
 4. **`brew upgrade thangaram611/tap/vigil`**. If it fails, the command ends
    there. The copy that runs is not in the keg, so it was not touched.
-5. **`exec` of the new keg's `vigil setup`.** Homebrew has deleted the old keg
-   by then, and with it, maybe, the file this process runs from. And only the
-   new version knows how it is installed: the old process must not finish the
-   job with old code. Plain `setup` is the one thing an old version asks of a
-   newer one. It asks before it starts, and runs its own `sudo -v`, which is
-   silent while the first answer holds (5 minutes by default). The `vigil` is
-   `<prefix>/bin/vigil` when that leads into Homebrew's keg. A keg that was not
-   linked stays unlinked through an upgrade, and something else may be at that
-   path: then it is `<prefix>/opt/vigil/bin/vigil`, which Homebrew keeps for
-   every keg.
+5. **`exec` of the new keg's `vigil setup`.** Homebrew has as a rule deleted
+   the old keg by then, and with it, maybe, the file this process runs from.
+   And only the new version knows how it is installed: the old process must not
+   finish the job with old code. Plain `setup` is the one thing an old version
+   asks of a newer one. It asks before it starts, and runs its own `sudo -v`,
+   which is silent while the first answer holds (5 minutes by default). The
+   `vigil` is `<prefix>/opt/vigil/bin/vigil`: Homebrew keeps that link for every
+   keg, and an upgrade moves it to the keg it built. `<prefix>/bin/vigil` is
+   missing when the keg is not linked, and may then be an older keg's or
+   another program. `setup` records the path it was run by, so after an
+   `upgrade` the record names the `opt` link.
 
 What it does not do:
 
@@ -695,8 +699,12 @@ Read from Homebrew's source, 7.0.22, on 2026-12-24:
 - `install/formula_installers.rb`: an upgrade unlinks the old keg before it
   builds. If the build fails it tries to link it again, and says nothing if
   that fails too.
-- `upgrade/installer.rb`, `formula_installer.rb`: a keg that was not linked is
-  upgraded without being linked. Only its `opt` link is made.
+- `keg.rb`, `upgrade/installer.rb`, `formula_installer.rb`: every keg has a
+  link in `opt`, and an upgrade moves it to the new keg. Unlinking, which an
+  upgrade does before it builds, leaves it. A keg that was not linked is
+  upgraded without being linked.
+- `cleanup.rb`: the old keg is removed after an upgrade, unless
+  `HOMEBREW_NO_INSTALL_CLEANUP` is set.
 - `utils/sudo.sh`, `system_command.rb`, `sandbox.rb`: Homebrew resets sudo's
   timestamp only when one of its own commands first needs `sudo`. Building a
   formula does not, and a build has a terminal of its own. So the password given
