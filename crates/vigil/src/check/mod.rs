@@ -584,7 +584,7 @@ fn read_caffeinate_pid(pidfile: &str) -> Option<u32> {
 /// display-holding). Mirrors bash `vigil_pmset_caffeinate_alive`.
 fn caffeinate_alive_identity(pid: u32) -> bool {
     use crate::power::caffeinate::{CaffeinateAssertion, MacCaffeinate};
-    MacCaffeinate.is_alive_by_identity(pid)
+    MacCaffeinate::default().is_alive_by_identity(pid)
 }
 
 /// Read provider activity and the existing VS Code gate without changing files.

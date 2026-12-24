@@ -99,7 +99,7 @@ impl MacPowerController {
     pub fn new(cfg: &crate::config::VigilConfig) -> Self {
         Self {
             ipc: crate::ipc::MacHelperClient::new(cfg),
-            caffeinate: crate::power::caffeinate::MacCaffeinate,
+            caffeinate: crate::power::caffeinate::MacCaffeinate::default(),
             sleep: crate::power::pmset::MacSleepReader,
             baseline_file: PathBuf::from(&cfg.baseline_file),
             caffeinate_pidfile: PathBuf::from(&cfg.caffeinate_pidfile),

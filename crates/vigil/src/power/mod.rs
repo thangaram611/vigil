@@ -208,8 +208,9 @@ impl<I: HelperClient, C: CaffeinateAssertion, S: SleepReader> PowerMachine<'_, I
     }
 
     /// Kill + clear the caffeinate child (best-effort). Used by both releases.
-    /// Only a `caffeinate` is killed: one that timed out since the last tick
-    /// is gone, and its pid may be another process's by now.
+    /// Only a `caffeinate` is killed: the pid may be one that a daemon since
+    /// gone wrote down, and another process's by now. This daemon's own child
+    /// keeps its pid, and is known for one without `ps`.
     fn kill_caffeinate(&self) {
         if let Some(pid) = self.caffeinate_pid()
             && self.caffeinate.is_caffeinate_basename(pid)
@@ -731,8 +732,8 @@ mod tests {
         assert!(m.caffeinate_alive());
     }
 
-    /// A `caffeinate` that timed out has been waited for, so its pid may be
-    /// another process's when the release comes.
+    /// The pidfile may be older than this daemon, and the pid in it another
+    /// process's by the time a release comes.
     #[test]
     fn a_release_does_not_kill_a_reused_non_caffeinate_pid() {
         const IMPOSTOR: u32 = 424242;

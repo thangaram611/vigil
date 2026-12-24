@@ -449,7 +449,7 @@ fn best_effort_full_release(cfg: &VigilConfig, ipc: &impl HelperClient) -> Optio
     let _ = ipc.status();
     let machine = PowerMachine {
         ipc,
-        caffeinate: &MacCaffeinate,
+        caffeinate: &MacCaffeinate::default(),
         sleep: &MacSleepReader,
         baseline_file: std::path::PathBuf::from(&cfg.baseline_file),
         caffeinate_pidfile: std::path::PathBuf::from(&cfg.caffeinate_pidfile),
