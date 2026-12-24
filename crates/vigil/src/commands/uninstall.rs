@@ -150,17 +150,8 @@ pub fn run(args: Vec<OsString>) -> ! {
     }
 
     let installer = MacosLaunchdInstaller::new();
-    // Homebrew, if the `vigil` that installed or this one is in a keg of it.
-    // The record is read before the install dir goes, and gives the keg even
-    // when Homebrew has removed it.
-    let recorded_dir = vigil::origin::recorded(&cfg).map(|(_, dir)| dir);
-    let running_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| vigil::origin::beside(&exe).ok());
-    let brew = [recorded_dir, running_dir]
-        .iter()
-        .flatten()
-        .find_map(|dir| Homebrew::of(dir));
+    // Looked for before the install dir goes, and the record with it.
+    let brew = Homebrew::find(&cfg);
     // Read before the daemon stops: that clears both.
     let recorded = recorded_hold(
         std::fs::read_to_string(&cfg.baseline_file).ok().as_deref(),

@@ -8,13 +8,18 @@
 //! and holds one README. `vigil uninstall` removes it, and then `vigil` too.
 //! Homebrew's refusal names it, which is why its name says what to do.
 //!
-//! `brew` is run by its path in the prefix this `vigil` is in, never looked up
-//! on `PATH`, and never told to update first: the tap that brought this `vigil`
-//! has the marker's formula.
+//! `vigil upgrade` has Homebrew build the newest `vigil`.
+//!
+//! `brew` is run by its path in the prefix the keg is in, never looked up on
+//! `PATH`, and never left to update itself on the way. The marker needs no
+//! update: the tap that brought this `vigil` has its formula. `vigil upgrade`
+//! does, and asks for one by itself, with `brew update`.
 
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use vigil::config::VigilConfig;
 
 /// The formula that keeps `brew uninstall vigil` from going through.
 pub(crate) const MARKER: &str = "vigil-uninstall-first";
@@ -33,6 +38,20 @@ impl Homebrew {
         Some(Self {
             prefix: prefix.to_path_buf(),
         })
+    }
+
+    /// Homebrew, if the `vigil` that installed or the running one is in a keg of
+    /// it. The record comes first, and gives the keg even when Homebrew has
+    /// removed it.
+    pub(crate) fn find(cfg: &VigilConfig) -> Option<Self> {
+        let recorded_dir = vigil::origin::recorded(cfg).map(|(_, dir)| dir);
+        let running_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| vigil::origin::beside(&exe).ok());
+        [recorded_dir, running_dir]
+            .iter()
+            .flatten()
+            .find_map(|dir| Self::of(dir))
     }
 
     /// True if `formula` is installed.
@@ -58,12 +77,38 @@ impl Homebrew {
         quietly(self.brew(&["uninstall", MARKER]))
     }
 
+    /// Fetch what is new, the tap included. Shows what `brew` prints.
+    pub(crate) fn update(&self) -> bool {
+        shown(self.brew(&["update"]))
+    }
+
+    /// True if the tap has a newer `vigil` than the one installed: asked about
+    /// one by name, `brew outdated` exits 1 when it is outdated.
+    pub(crate) fn has_newer_vigil(&self) -> bool {
+        quietly(self.brew(&["outdated", &format!("{TAP}/vigil")])).is_err()
+    }
+
+    /// Build and link the newer `vigil`. Shows what `brew` prints.
+    pub(crate) fn upgrade_vigil(&self) -> bool {
+        shown(self.brew(&["upgrade", &format!("{TAP}/vigil")]))
+    }
+
+    /// The `vigil` that Homebrew has linked.
+    pub(crate) fn vigil(&self) -> PathBuf {
+        self.prefix.join("bin/vigil")
+    }
+
     /// Become `brew uninstall vigil`. This process may be the `vigil` in the
     /// keg that goes, so it does not wait for it. Returns only if `brew` could
     /// not be run.
     pub(crate) fn uninstall_vigil(&self) -> std::io::Error {
         self.brew(&["uninstall", "vigil"]).exec()
     }
+}
+
+/// Run `brew` with what it prints. True if it succeeded.
+fn shown(mut brew: Command) -> bool {
+    brew.status().is_ok_and(|status| status.success())
 }
 
 /// Run `brew` without showing what it prints. On failure, the last thing it said.

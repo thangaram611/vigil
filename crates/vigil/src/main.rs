@@ -41,6 +41,8 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
+    /// Upgrade the Homebrew package, then run the new version's setup
+    Upgrade,
     /// Remove helper + plist, restore baseline, wipe state
     Uninstall {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -261,6 +263,7 @@ fn dispatch(command: Command) -> ! {
             std::process::exit(0);
         }
         Command::Setup { args } => commands::setup::run(args),
+        Command::Upgrade => commands::upgrade::run(),
         Command::Uninstall { args } => commands::uninstall::run(args),
         Command::Start { args } => commands::start::run(args),
         Command::Stop { args } => commands::stop::run(args),

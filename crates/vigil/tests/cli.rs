@@ -109,6 +109,7 @@ fn every_subcommand_listed_in_help() {
     let help = String::from_utf8_lossy(&out.stdout);
     for sub in [
         "setup",
+        "upgrade",
         "uninstall",
         "start",
         "stop",

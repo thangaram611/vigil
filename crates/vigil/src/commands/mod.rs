@@ -31,6 +31,7 @@ pub mod status;
 pub mod stop;
 pub mod tui;
 pub mod uninstall;
+pub mod upgrade;
 
 /// Re-exported so the read-only commands (status/doctor/run/log) reach the
 /// operational-failure exit code via `super::EX_ERROR` (they were authored as

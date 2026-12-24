@@ -112,11 +112,17 @@ launchd and the menu-bar plugin run the copy, never the Homebrew keg. An install
 ### Upgrade
 
 ```bash
+vigil upgrade
+```
+
+One command. It runs `brew update`, and stops there if Homebrew has no newer version and the installed copy is current. Otherwise it asks for your password, before the build, and changes nothing if `sudo` refuses. Then it does the two steps you could do by hand:
+
+```bash
 brew upgrade vigil
 vigil setup
 ```
 
-`brew upgrade` replaces the command and leaves the daemon, the lock helper and the root helper as they were. From then until `vigil setup` has run, the menu bar shows `Update` beside the eye and offers **Finish the update…**, and `vigil status` and `vigil doctor` say that an update is ready.
+`brew upgrade` replaces the command and leaves the daemon, the lock helper and the root helper as they were. From then until `vigil setup` has run, the menu bar shows `Update` beside the eye and offers **Finish the update…**, and `vigil status` and `vigil doctor` say that an update is ready. If the build fails, `vigil upgrade` stops, and the Vigil that runs is not touched.
 
 ### Uninstall
 
@@ -260,7 +266,8 @@ The icon is an eye: Vigil keeps watch while the Mac stays awake.
 
 | Command | Use |
 | --- | --- |
-| `vigil setup` | Install the copy that runs, the user LaunchAgent, the root helper and log rotation. Run it after `brew install` and after every `brew upgrade`. |
+| `vigil setup` | Install the copy that runs, the user LaunchAgent, the root helper and log rotation. Run it after `brew install`, and after a `brew upgrade` done by hand. |
+| `vigil upgrade` | Upgrade the Homebrew package, then run the new version's `setup`. |
 | `vigil start` / `vigil stop` | Bootstrap or boot out the LaunchAgent, and open or quit SwiftBar with it. |
 | `vigil reload` | Copy the daemon and lock helper again and restart launchd, without a password. It leaves the root helper as it is. |
 | `vigil status` | Say whether the Mac is staying awake, why, and who is working. `--verbose` adds the evidence; `--json` is schema version 3. |
@@ -281,7 +288,7 @@ The icon is an eye: Vigil keeps watch while the Mac stays awake.
 daemon. It reports the matching post-action evaluation and hold reason. Real work
 or uncertain demand can keep the hold engaged. Timeout means the outcome is
 unknown. Old tick files expose legacy policy with unknown session counts and
-cannot acknowledge refresh; run `vigil setup` after an upgrade.
+cannot acknowledge refresh; run `vigil setup` after a `brew upgrade` done by hand.
 
 Immediately after `start`, `reload`, or login, `vigil status` may briefly report `daemon: starting` while launchd has started the daemon but the first tick has not completed.
 
