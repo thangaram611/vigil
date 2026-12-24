@@ -20,7 +20,7 @@
 
 ![Vigil hero image showing a locked laptop, command blocks, and a power shield](docs/assets/vigil-hero.png)
 
-> **Status: personal macOS tool.** Feature-complete for one machine and one workflow. No releases, no Homebrew tap, no Linux or Windows port — see [`ROADMAP.md`](./ROADMAP.md) for why. If you want a packaged app for this, use [`adrafinil`](https://github.com/kageroumado/adrafinil).
+> **Status: personal macOS tool.** Feature-complete for one machine and one workflow, and installed from a Homebrew tap. No Linux or Windows port — see [`ROADMAP.md`](./ROADMAP.md) for why. If you want a packaged app for this, use [`adrafinil`](https://github.com/kageroumado/adrafinil).
 
 ## What Vigil Is
 
@@ -369,7 +369,7 @@ If you depend on overnight closed-lid runs, use clamshell mode. See [`docs/apple
 
 ## Roadmap
 
-Vigil is done growing sideways. Linux, Windows, a native tray app, and public releases were dropped on 2026-09-20; session activity now has explicit coverage limits, and new agent surfaces remain subject to local verification. See [`ROADMAP.md`](./ROADMAP.md).
+Vigil is done growing sideways. Linux, Windows and a native tray app were dropped on 2026-09-20; releases, dropped with them, came back on 2026-12-24 as a Homebrew formula. Session activity now has explicit coverage limits, and new agent surfaces remain subject to local verification. See [`ROADMAP.md`](./ROADMAP.md).
 
 ## Development
 

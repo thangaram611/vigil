@@ -1,8 +1,8 @@
 # Vigil Roadmap
 
-**Vigil is a personal macOS tool.** It is not a product: no releases, no Homebrew tap, no cross-OS port. `main` is the working state.
+**Vigil is a personal macOS tool**, shipped as a Homebrew formula in [`thangaram611/homebrew-tap`](https://github.com/thangaram611/homebrew-tap). It is not a product, and there is no cross-OS port. A release is a tag that the formula builds; `main` is the working state.
 
-That was decided on 2026-09-20. The category is covered — [`adrafinil`](https://github.com/kageroumado/adrafinil) owns the macOS niche, and Claude Code, Codex, and Copilot CLI all inhibit idle sleep themselves. The evidence is in [`VIABILITY-REVIEW-2026-08-04.md`](./VIABILITY-REVIEW-2026-08-04.md). What Vigil still does that nothing else does for this machine: hookless Copilot CLI and VS Code Copilot Chat detection, restoring the prior `SleepDisabled` value, and the built-in lock guard.
+The scope was decided on 2026-09-20, with no releases and no Homebrew tap. That part was reversed on 2026-12-24: `brew install thangaram611/tap/vigil` followed by `vigil setup` replaces the install from a source checkout. The rest stands. The category is covered — [`adrafinil`](https://github.com/kageroumado/adrafinil) owns the macOS niche, and Claude Code, Codex, and Copilot CLI all inhibit idle sleep themselves. The evidence is in [`VIABILITY-REVIEW-2026-08-04.md`](./VIABILITY-REVIEW-2026-08-04.md). What Vigil still does that nothing else does for this machine: hookless Copilot CLI and VS Code Copilot Chat detection, restoring the prior `SleepDisabled` value, and the built-in lock guard.
 
 ## Shipped
 
@@ -21,9 +21,9 @@ That was decided on 2026-09-20. The category is covered — [`adrafinil`](https:
 
 ## Dropped
 
-- **Linux (5.8) and Windows (5.9).** The partial Linux power path was removed; the workspace refuses to compile off macOS.
+- **Linux (5.8) and Windows (5.9).** The partial Linux power path was removed; the workspace refuses to compile off macOS. Scoop and winget packages are out with them.
 - **Native menu-bar/tray app.** Replaced by the SwiftBar plugin.
-- **The all-phases release gate, v1.0.0, and the Homebrew tap.**
+- **The all-phases release gate.** Releases began on 2026-12-24 without it.
 - **Pause on lid close (2026-11-19).** The commute failures were network loss under a hold, not sleep. Claude Code's `CLAUDE_CODE_RETRY_WATCHDOG` waits out the outage and Codex waits for the network by itself, so the hold now lets a closed Mac resume on any network. No pause feature or provider hooks; agent-companion's `docs/MVP_TRACKER.md` decision 11 has the evidence.
 
 ## Open

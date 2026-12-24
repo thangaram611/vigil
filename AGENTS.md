@@ -1,6 +1,6 @@
 # Vigil — agent notes
 
-Personal macOS tool. Scope and what was dropped: [`ROADMAP.md`](./ROADMAP.md). Do not start cross-OS, release, or packaging work.
+Personal macOS tool, shipped as a Homebrew formula in `thangaram611/homebrew-tap`. Scope and what was dropped: [`ROADMAP.md`](./ROADMAP.md). Do not start cross-OS work: no Linux or Windows port, no Scoop or winget package.
 
 ## Verify
 
