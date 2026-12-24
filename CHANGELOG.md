@@ -8,8 +8,8 @@ releases. Per-commit detail lives in `git log`; scope lives in
 
 ## 0.1.0 — 2026-12-24
 
-The first release. It holds everything below, and what it took to install Vigil
-without a source checkout.
+The first release. It holds what Vigil did before it had releases, and what it
+took to install it without a source checkout.
 
 - **Vigil installs with Homebrew.** `brew install thangaram611/tap/vigil`, then
   `vigil setup`. The formula builds from source on Apple Silicon with macOS 26
@@ -34,8 +34,8 @@ without a source checkout.
   rule. The menu bar shows `Removed` and offers **Uninstall…**, which runs the
   installed copy's own `vigil uninstall`. Run from Homebrew, or on what
   Homebrew's `vigil` installed, `vigil uninstall` ends by naming `brew uninstall
-  vigil`. While `brew upgrade` builds, its link is gone and the old keg is not:
-  that is not a removal, and the menu says nothing.
+  vigil`. While `brew upgrade` or `brew reinstall` builds, the link is gone and
+  the package is not: that is not a removal, and the menu says nothing.
 - **`setup` and `uninstall` ask for the password before they change anything.**
   They asked at the first privileged step. A `sudo` that refused there, on an
   account whose admin rights are switched off or after a wrong password, left

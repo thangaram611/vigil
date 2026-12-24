@@ -9,7 +9,7 @@
 //!
 //! - Does the recorded path still lead to the recorded directory? Another
 //!   directory is an upgrade, waiting for `vigil setup`. Nothing at all, with
-//!   the directory gone too, is a package removed before `vigil uninstall`.
+//!   the package gone too, is a package removed before `vigil uninstall`.
 //! - Is the root helper that runs the one that was staged? `reload` stages it
 //!   and cannot install it.
 //!
@@ -19,9 +19,12 @@
 //! there asks nothing (measured 2026-12-24, macOS 27.2). The price: binaries
 //! replaced in place, by a rebuild or `brew reinstall`, go unnoticed.
 //!
-//! Homebrew removes its link for as long as an upgrade builds, and keeps the
-//! old keg until the new one is linked. A path that leads nowhere while the
-//! recorded directory still stands is therefore not a removal.
+//! Homebrew removes its link for as long as it builds. An upgrade keeps the
+//! old keg until the new one is linked; a reinstall moves the keg aside, to
+//! `0.1.0.reinstall`. Only `brew uninstall` leaves `Cellar/vigil` empty, and
+//! removes it. So a path that leads nowhere is a removal only when the package
+//! has no folder left: `Cellar/vigil` for a keg, the recorded directory for
+//! anything else.
 //!
 //! Read-only apart from [`record`].
 
@@ -50,6 +53,14 @@ pub enum Origin {
 pub fn beside(vigil: &Path) -> io::Result<PathBuf> {
     let real = std::fs::canonicalize(vigil)?;
     Ok(real.parent().unwrap_or(&real).to_path_buf())
+}
+
+/// The folder Homebrew keeps the versions of Vigil in, `<prefix>/Cellar/vigil`,
+/// if `dir` is in a keg: what `brew uninstall vigil` removes.
+pub fn rack(dir: &Path) -> Option<&Path> {
+    let named = |at: &Path, name: &str| at.file_name().is_some_and(|it| it == name);
+    dir.ancestors()
+        .find(|at| named(at, "vigil") && at.parent().is_some_and(|up| named(up, "Cellar")))
 }
 
 fn record_file(cfg: &VigilConfig) -> PathBuf {
@@ -87,10 +98,10 @@ fn judge(cfg: &VigilConfig, same_helper: impl FnOnce(&Path, &Path) -> bool) -> O
     };
     let leads_to = match beside(&vigil) {
         Ok(leads_to) => leads_to,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && !dir.is_dir() => {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !rack(&dir).unwrap_or(&dir).is_dir() => {
             return Origin::Gone(vigil);
         }
-        // No link while the keg stands: an upgrade is building. Any other
+        // No link while the package stands: Homebrew is building. Any other
         // error says nothing about the package.
         Err(_) => dir.clone(),
     };
@@ -122,12 +133,13 @@ pub struct Watch {
     seen: Option<([Option<Stamp>; 2], bool)>,
 }
 
-/// Enough of a file to tell that it was replaced.
+/// Enough of a file to tell that it was replaced, or made readable: the time
+/// its inode last changed moves with its contents, its owner and its mode.
 type Stamp = (u64, u64, i64, i64);
 
 fn stamp(path: &Path) -> Option<Stamp> {
     let m = std::fs::metadata(path).ok()?;
-    Some((m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+    Some((m.ino(), m.len(), m.ctime(), m.ctime_nsec()))
 }
 
 impl Watch {
@@ -241,6 +253,24 @@ mod tests {
     }
 
     #[test]
+    fn a_reinstall_is_not_a_removal_while_it_builds() {
+        let mac = mac();
+        let one = mac.keg("1");
+        mac.link_to(&one);
+        mac.setup(&one);
+
+        // `brew reinstall` takes the link away and moves the keg aside.
+        let keg = one.ancestors().nth(2).unwrap();
+        std::fs::remove_file(&mac.link).unwrap();
+        std::fs::rename(keg, keg.with_extension("reinstall")).unwrap();
+        assert_eq!(of(&mac.cfg), Origin::Current(mac.link.clone()));
+        // Then it builds the keg again, links it, and drops the one aside.
+        mac.link_to(&mac.keg("1"));
+        std::fs::remove_dir_all(keg.with_extension("reinstall")).unwrap();
+        assert_eq!(of(&mac.cfg), Origin::Current(mac.link.clone()));
+    }
+
+    #[test]
     fn a_root_helper_that_is_not_the_one_staged_is_a_change() {
         let mac = mac();
         let one = mac.keg("1");
@@ -271,7 +301,8 @@ mod tests {
     }
 
     #[test]
-    fn the_watch_reads_the_helpers_again_when_one_is_replaced() {
+    fn the_watch_reads_the_helpers_again_only_when_one_is_replaced() {
+        use std::os::unix::fs::PermissionsExt;
         let mac = mac();
         let one = mac.keg("1");
         mac.link_to(&one);
@@ -279,12 +310,28 @@ mod tests {
         assert_eq!(watch.origin(&mac.cfg), Origin::Unknown);
         mac.setup(&one);
         assert_eq!(watch.origin(&mac.cfg), Origin::Current(mac.link.clone()));
+
+        // Not read again while both stand: an answer planted here comes back.
+        let (stamps, _) = watch.seen.unwrap();
+        watch.seen = Some((stamps, false));
+        assert_eq!(watch.origin(&mac.cfg), Origin::Changed(mac.link.clone()));
+        watch.seen = Some((stamps, true));
+
+        // Replaced as `setup` does it, by a rename. Same length: the contents tell.
+        let replace = |path: &Path, text: &str| {
+            std::fs::write(path.with_extension("new"), text).unwrap();
+            std::fs::rename(path.with_extension("new"), path).unwrap();
+        };
+        replace(&mac.staged(), "vigil-root-helper 2");
+        assert_eq!(watch.origin(&mac.cfg), Origin::Changed(mac.link.clone()));
+        replace(Path::new(&mac.cfg.root_helper), "vigil-root-helper 2");
         assert_eq!(watch.origin(&mac.cfg), Origin::Current(mac.link.clone()));
 
-        // Same length, so only the contents tell.
-        std::fs::write(mac.staged(), "vigil-root-helper 2").unwrap();
+        // One that could not be read is read again once it can be.
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&mac.cfg.root_helper, mode(0o000)).unwrap();
         assert_eq!(watch.origin(&mac.cfg), Origin::Changed(mac.link.clone()));
-        std::fs::copy(mac.staged(), &mac.cfg.root_helper).unwrap();
+        std::fs::set_permissions(&mac.cfg.root_helper, mode(0o755)).unwrap();
         assert_eq!(watch.origin(&mac.cfg), Origin::Current(mac.link.clone()));
     }
 }

@@ -531,7 +531,7 @@ once a second and reads the two helpers again only when one was replaced;
 | --- | --- | --- |
 | The same directory, and the staged root helper running | nothing | `doctor`: `state: current` |
 | Another directory (after `brew upgrade`), or a root helper that is not the one staged (after a `reload`) | `Update`, **Finish the update…** runs that `vigil`'s `setup` | "an update is ready", and that command |
-| Nothing, and the directory gone too: `brew uninstall` before `vigil uninstall` | `Removed`, **Uninstall…** runs the installed copy's `uninstall` | the command to run |
+| Nothing, and the package gone too: `brew uninstall` before `vigil uninstall` | `Removed`, **Uninstall…** runs the installed copy's `uninstall` | the command to run |
 
 Two things shaped this.
 
@@ -543,9 +543,12 @@ Two things shaped this.
   checkout or `brew reinstall`, go unnoticed until the next `setup` or `reload`.
 - **A missing link is not a removal.** `brew upgrade` unlinks the old keg
   before it builds the new one and removes it only after linking that
-  (`install/formula_installers.rb`, Homebrew 7.0). For the minutes between,
-  `/opt/homebrew/bin/vigil` does not exist and the recorded directory does: the
-  menu says nothing.
+  (`install/formula_installers.rb`, Homebrew 7.0); `brew reinstall` unlinks the
+  keg and moves it aside, to `0.1.0.reinstall` (`reinstall/reinstall.rb`). For
+  as long as either builds, `/opt/homebrew/bin/vigil` does not exist and
+  `Cellar/vigil` does: the menu says nothing. Only `brew uninstall` removes
+  `Cellar/vigil`, and that is what `Removed` waits for. So `brew unlink vigil`
+  says nothing either.
 
 A `vigil` in a checkout builds the workspace first (`cargo build --release`)
 and continues as the `vigil` just built: the binary you ran is older than the

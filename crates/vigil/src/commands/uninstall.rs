@@ -49,11 +49,7 @@ fn remove_dev_link(link: &std::path::Path) -> bool {
 /// True if `vigil` is in a Homebrew keg, `<prefix>/Cellar/vigil/<version>/`:
 /// what `brew uninstall vigil` removes, and `vigil uninstall` cannot.
 fn in_homebrew(vigil: &std::path::Path) -> bool {
-    let Ok(dir) = vigil::origin::beside(vigil) else {
-        return false;
-    };
-    let mut parts = dir.components().map(|part| part.as_os_str());
-    parts.any(|part| part == "Cellar") && parts.next().is_some_and(|name| name == "vigil")
+    vigil::origin::beside(vigil).is_ok_and(|dir| vigil::origin::rack(&dir).is_some())
 }
 
 /// What the release attempt left of `SleepDisabled`.
@@ -158,20 +154,6 @@ pub fn run(args: Vec<OsString>) -> ! {
         std::process::exit(0);
     }
 
-    // The password first, if anything here is root's to remove.
-    let roots = [
-        cfg.newsyslog_file.as_str(),
-        LEGACY_SUDOERS_FILE,
-        helper_plist_path(),
-        cfg.power_helper_dir.as_str(),
-        cfg.root_helper.as_str(),
-    ];
-    if RealLaunchctl.print_ok("system", HELPER_LABEL)
-        || roots.iter().any(|path| std::path::Path::new(path).exists())
-    {
-        super::require_sudo_or_die("nothing was removed");
-    }
-
     let installer = MacosLaunchdInstaller::new();
     // Homebrew's, if this `vigil` or the one that installed is in a keg. Read
     // before the install dir goes, and the record with it.
@@ -184,6 +166,22 @@ pub fn run(args: Vec<OsString>) -> ! {
         std::fs::read_to_string(&cfg.baseline_file).ok().as_deref(),
         tick::read(cfg.daemon_tick_file.as_ref()).as_ref(),
     );
+
+    // The password first, if anything here is root's to remove, or a hold is
+    // on record that only `sudo` can end once the helper is gone.
+    let roots = [
+        cfg.newsyslog_file.as_str(),
+        LEGACY_SUDOERS_FILE,
+        helper_plist_path(),
+        cfg.power_helper_dir.as_str(),
+        cfg.root_helper.as_str(),
+    ];
+    if recorded
+        || RealLaunchctl.print_ok("system", HELPER_LABEL)
+        || roots.iter().any(|path| std::path::Path::new(path).exists())
+    {
+        super::require_sudo_or_die("nothing was removed");
+    }
 
     ui.intro("vigil: uninstalling");
 
