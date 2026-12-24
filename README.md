@@ -105,6 +105,7 @@ Homebrew builds Vigil from source on your Mac. The formula accepts Apple Silicon
 4. Installs `/etc/newsyslog.d/vigil.conf` to rotate the daemon's and the root helper's log.
 5. Installs and bootstraps the user LaunchAgent.
 6. Writes the SwiftBar menu-bar plugin, if SwiftBar has a plugin folder configured.
+7. Installs `vigil-uninstall-first` with Homebrew, a second formula from the tap that holds nothing and depends on `vigil`. While it is installed, Homebrew refuses `brew uninstall vigil`.
 
 launchd and the menu-bar plugin run the copy, never the Homebrew keg. An install therefore changes only when you run `vigil setup` (or `vigil reload`, which leaves the root helper alone and needs no password), and the root helper is a root-owned file outside Homebrew's prefix, which your user can write.
 
@@ -121,14 +122,22 @@ vigil setup
 
 ```bash
 vigil uninstall
-brew uninstall vigil
 ```
 
-In that order: Homebrew cannot remove the root helper, the LaunchAgent or the newsyslog rule, and has no step that could. `vigil uninstall` asks for your password first too, and removes nothing if `sudo` refuses.
+One command. It asks for your password first, and removes nothing if `sudo` refuses. When what Vigil installed is gone, it removes `vigil-uninstall-first` and asks whether to remove the `vigil` command too; a yes runs `brew uninstall vigil`.
+
+`brew uninstall vigil` by itself is refused while Vigil is set up:
+
+```text
+Error: Refusing to uninstall /opt/homebrew/Cellar/vigil/0.1.3
+because it is required by vigil-uninstall-first, which is currently installed.
+```
+
+Homebrew cannot remove the root helper, the LaunchAgent or the newsyslog rule, and a formula has no step that could. So `vigil setup` installs `vigil-uninstall-first`, and Homebrew's own rule about dependents does the refusing.
 
 `vigil uninstall` removes everything Vigil installed: the helper, newsyslog entry, LaunchAgent, install and runtime state, logs under `~/Library/Logs/vigil`, `~/.config/vigil`, and the menu-bar plugin with the folders SwiftBar keeps for it. If the helper cannot end Vigil's hold, `uninstall` turns sleep back on itself. If sleep is disabled and that is not known to be Vigil's doing, it leaves that alone and says how to undo it. It quits SwiftBar but leaves the app installed (`brew uninstall --cask swiftbar` removes it).
 
-If `brew uninstall vigil` ran first, everything keeps running. The menu bar shows `Removed` and offers **Uninstall…**, and the installed copy still does the job:
+If the package was removed anyway (`--ignore-dependencies`, or both formulae named at once), everything keeps running. The menu bar shows `Removed` and offers **Uninstall…**, and the installed copy still does the job:
 
 ```bash
 "$HOME/Library/Application Support/vigil/bin/vigil" uninstall
@@ -245,7 +254,7 @@ The icon is an eye: Vigil keeps watch while the Mac stays awake.
 | warning triangle | Vigil is not running though it was not stopped; **Find out why…** runs `vigil doctor` |
 | `Always` / `Never` beside the icon | A manual mode is set (`Never` shows a struck-through eye) |
 | `Update` beside the icon | `brew upgrade` replaced the command; **Finish the update…** runs the new `vigil setup` |
-| `Removed` beside the icon | The command was uninstalled before `vigil uninstall`; **Uninstall…** removes what it installed |
+| `Removed` beside the icon | The command was removed before `vigil uninstall`, which takes forcing Homebrew; **Uninstall…** removes what it installed |
 
 ## Command Surface
 
@@ -266,7 +275,7 @@ The icon is an eye: Vigil keeps watch while the Mac stays awake.
 | `vigil lock doctor` | Check Input Monitoring, Accessibility, and event-tap readiness. |
 | `vigil config` / `vigil config --json` | Print the fully resolved configuration. |
 | `vigil completions <shell>` | Emit shell completions. |
-| `vigil uninstall` | Remove install components and restore the baseline. |
+| `vigil uninstall` | Remove install components and restore the baseline, then the Homebrew package if you say so. |
 
 `vigil refresh` has a single 2-second response deadline and never starts an absent
 daemon. It reports the matching post-action evaluation and hold reason. Real work

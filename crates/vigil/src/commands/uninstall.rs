@@ -29,6 +29,7 @@ use vigil::service::{
     ServiceInstaller, StopState,
 };
 
+use super::homebrew::{Homebrew, MARKER};
 use super::tui::Tui;
 use super::{
     LEGACY_SUDOERS_FILE, die, helper_plist_path, interactive, load_config_or_exit,
@@ -44,12 +45,6 @@ const ENABLE_SLEEP: [&str; 4] = ["/usr/bin/pmset", "-a", "disablesleep", "0"];
 fn remove_dev_link(link: &std::path::Path) -> bool {
     std::fs::read_link(link).is_ok_and(|target| target.ends_with("target/release/vigil"))
         && std::fs::remove_file(link).is_ok()
-}
-
-/// True if `vigil` is in a Homebrew keg, `<prefix>/Cellar/vigil/<version>/`:
-/// what `brew uninstall vigil` removes, and `vigil uninstall` cannot.
-fn in_homebrew(vigil: &std::path::Path) -> bool {
-    vigil::origin::beside(vigil).is_ok_and(|dir| vigil::origin::rack(&dir).is_some())
 }
 
 /// What the release attempt left of `SleepDisabled`.
@@ -155,12 +150,17 @@ pub fn run(args: Vec<OsString>) -> ! {
     }
 
     let installer = MacosLaunchdInstaller::new();
-    // Homebrew's, if this `vigil` or the one that installed is in a keg. Read
-    // before the install dir goes, and the record with it.
-    let homebrew = [vigil::origin::recorded(&cfg), std::env::current_exe().ok()]
+    // Homebrew, if the `vigil` that installed or this one is in a keg of it.
+    // The record is read before the install dir goes, and gives the keg even
+    // when Homebrew has removed it.
+    let recorded_dir = vigil::origin::recorded(&cfg).map(|(_, dir)| dir);
+    let running_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| vigil::origin::beside(&exe).ok());
+    let brew = [recorded_dir, running_dir]
         .iter()
         .flatten()
-        .any(|vigil| in_homebrew(vigil));
+        .find_map(|dir| Homebrew::of(dir));
     // Read before the daemon stops: that clears both.
     let recorded = recorded_hold(
         std::fs::read_to_string(&cfg.baseline_file).ok().as_deref(),
@@ -394,12 +394,31 @@ pub fn run(args: Vec<OsString>) -> ! {
             &format!("     PATH symlink: removed {}", link.display()),
         );
     }
+    // Homebrew's guard goes last: until here, Vigil was still set up.
+    if let Some(brew) = brew.as_ref().filter(|brew| brew.has(MARKER)) {
+        let line = match brew.unmark() {
+            Ok(()) => format!("Homebrew: removed {MARKER}"),
+            Err(e) => {
+                format!("Homebrew: could not remove {MARKER} ({e}). Run: brew uninstall {MARKER}")
+            }
+        };
+        pb.detail(&line, &format!("     {line}"));
+    }
     pb.done("local files cleared");
+
+    // The command itself is Homebrew's to remove, and one uninstall is enough.
+    let package = brew.filter(|brew| brew.has("vigil"));
+    let remove_package = package.is_some()
+        && ui.confirm(
+            "Remove the vigil command too? Runs brew uninstall vigil.",
+            true,
+        );
 
     // Outro: rail bottom (interactive) or the verbatim plain completion lines.
     // macOS keeps its own records of Vigil, and has no per-item remover for them.
     let left = [
-        homebrew.then_some("Homebrew still has the vigil command: brew uninstall vigil"),
+        (package.is_some() && !remove_package)
+            .then_some("Homebrew still has the vigil command: brew uninstall vigil"),
         swiftbar.map(|_| "SwiftBar is still installed: brew uninstall --cask swiftbar"),
         Some(
             "macOS keeps its own launchd and Login Items records of Vigil; they name files that are gone",
@@ -417,6 +436,13 @@ pub fn run(args: Vec<OsString>) -> ! {
     }
     for line in left.into_iter().flatten() {
         anstream::println!("  {line}");
+    }
+    if let Some(brew) = package.filter(|_| remove_package) {
+        anstream::println!();
+        let e = brew.uninstall_vigil();
+        die(&format!(
+            "could not run brew ({e}). Run: brew uninstall vigil"
+        ));
     }
     std::process::exit(0);
 }
@@ -605,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn a_keg_is_homebrews_to_remove() {
+    fn homebrew_is_found_through_its_link_to_the_keg() {
         let dir = tempfile::tempdir().unwrap();
         let keg = dir.path().join("Cellar/vigil/0.1.0/libexec/bin");
         let bin = dir.path().join("bin");
@@ -618,10 +644,14 @@ mod tests {
         std::fs::remove_file(bin.join("vigil")).unwrap();
         std::os::unix::fs::symlink(keg.join("vigil"), bin.join("vigil")).unwrap();
 
-        assert!(in_homebrew(&bin.join("vigil")));
-        assert!(in_homebrew(&keg.join("vigil")));
-        assert!(!in_homebrew(&checkout.join("vigil")));
-        assert!(!in_homebrew(&dir.path().join("gone/vigil")));
+        let brewed = |vigil: &std::path::Path| {
+            let dir = vigil::origin::beside(vigil).ok();
+            dir.and_then(|dir| Homebrew::of(&dir)).is_some()
+        };
+        assert!(brewed(&bin.join("vigil")));
+        assert!(brewed(&keg.join("vigil")));
+        assert!(!brewed(&checkout.join("vigil")));
+        assert!(!brewed(&dir.path().join("gone/vigil")));
     }
 
     #[test]

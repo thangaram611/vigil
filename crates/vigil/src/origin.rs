@@ -78,22 +78,17 @@ pub fn record(cfg: &VigilConfig, vigil: &Path) -> io::Result<()> {
     )
 }
 
-/// The recorded `vigil` and its directory at the time.
-fn read(cfg: &VigilConfig) -> Option<(PathBuf, PathBuf)> {
+/// The recorded `vigil` and the directory it was in, if there is a record.
+pub fn recorded(cfg: &VigilConfig) -> Option<(PathBuf, PathBuf)> {
     let text = std::fs::read_to_string(record_file(cfg)).ok()?;
     let mut lines = text.lines().filter(|line| !line.is_empty());
     Some((lines.next()?.into(), lines.next()?.into()))
 }
 
-/// The recorded `vigil`, if there is a record.
-pub fn recorded(cfg: &VigilConfig) -> Option<PathBuf> {
-    read(cfg).map(|(vigil, _)| vigil)
-}
-
 /// [`of`], with the comparison of the staged root helper and the running one
 /// left to the caller.
 fn judge(cfg: &VigilConfig, same_helper: impl FnOnce(&Path, &Path) -> bool) -> Origin {
-    let Some((vigil, dir)) = read(cfg) else {
+    let Some((vigil, dir)) = recorded(cfg) else {
         return Origin::Unknown;
     };
     let leads_to = match beside(&vigil) {
@@ -221,7 +216,9 @@ mod tests {
         let one = mac.keg("1");
         mac.link_to(&one);
         mac.setup(&one);
-        assert_eq!(recorded(&mac.cfg), Some(mac.link.clone()));
+        // The path as given, and the directory it really was in.
+        let real = one.canonicalize().unwrap();
+        assert_eq!(recorded(&mac.cfg), Some((mac.link.clone(), real)));
         assert_eq!(of(&mac.cfg), Origin::Current(mac.link.clone()));
 
         // `brew upgrade` takes the link away for as long as it builds.

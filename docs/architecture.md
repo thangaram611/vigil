@@ -531,7 +531,7 @@ once a second and reads the two helpers again only when one was replaced;
 | --- | --- | --- |
 | The same directory, and the staged root helper running | nothing | `doctor`: `state: current` |
 | Another directory (after `brew upgrade`), or a root helper that is not the one staged (after a `reload`) | `Update`, **Finish the update…** runs that `vigil`'s `setup` | "an update is ready", and that command |
-| Nothing, and the package gone too: `brew uninstall` before `vigil uninstall` | `Removed`, **Uninstall…** runs the installed copy's `uninstall` | the command to run |
+| Nothing, and the package gone too: Homebrew forced to remove it before `vigil uninstall` | `Removed`, **Uninstall…** runs the installed copy's `uninstall` | the command to run |
 
 Two things shaped this.
 
@@ -560,3 +560,48 @@ as it is and never calls cargo. Nothing links a dev build onto `PATH`.
 plist and goes bootout→bootstrap, never `kickstart -k`. It stages the root
 helper but cannot install it, having no password: when the one running is
 another, the menu says `Update` until `setup` has run.
+
+## Why Homebrew holds a second formula
+
+`brew uninstall vigil` deletes the keg and nothing else. A formula has no
+uninstall step (only casks do, and a cask cannot build from source), so the root
+helper, the LaunchAgent and the newsyslog rule would stay, with no `vigil` left
+to remove them. Homebrew does refuse to remove a formula that another installed
+one depends on. `vigil setup`, run from a keg, therefore ends by installing
+`vigil-uninstall-first` from the tap: it depends on `vigil` and holds one
+README. Its name is the one thing Homebrew says about it:
+
+```text
+Error: Refusing to uninstall /opt/homebrew/Cellar/vigil/0.1.3
+because it is required by vigil-uninstall-first, which is currently installed.
+You can override this and force removal with:
+  brew uninstall --ignore-dependencies vigil
+```
+
+`vigil uninstall` removes the marker when everything else is gone, and then
+asks whether to remove the command too: a yes makes it `brew uninstall vigil`.
+One command uninstalls Vigil, and the other is refused until it has run.
+
+What was measured, on 2026-12-24 with Homebrew 7.0:
+
+- With the marker installed, `brew upgrade` and `brew reinstall` of the main
+  formula run as before and leave the marker alone. Its formula has a fixed
+  version, so a release never touches it.
+- Removing the marker leaves `vigil` installed: it was installed on request,
+  not as a dependency.
+- Installing the marker takes about 12 s, once. `setup` skips it when it is
+  there. If `brew` fails, `setup` warns and finishes; `doctor` shows a missing
+  marker, and the next `setup` tries again.
+- `brew leaves` lists the marker, not `vigil`.
+- A lock would not have worked: with a file in the keg made immutable, `brew
+  uninstall` printed "Operation not permitted", deleted the rest of the keg
+  and left it half removed.
+
+Forcing Homebrew still works (`--ignore-dependencies`, or naming both
+formulae). Then the `Removed` notice above is what is left, and its
+**Uninstall…** removes the marker too.
+
+`brew` is run by its path in the prefix the keg is in, never looked up on
+`PATH`, with `HOMEBREW_NO_AUTO_UPDATE`: the tap that brought this `vigil` has
+the marker's formula. A dev build from a checkout installs no marker.
+

@@ -20,6 +20,7 @@ use vigil::check::{CheckEngine, CheckMode, HelperInspection, StatusSnapshot};
 use vigil::config::VigilConfig;
 use vigil::origin::Origin;
 
+use super::homebrew::{Homebrew, MARKER};
 use super::{load_config_or_exit, now_unix};
 
 /// Parsed `doctor` invocation.
@@ -324,6 +325,16 @@ fn render_doctor(cfg: &VigilConfig, snap: &StatusSnapshot, verbose: bool) -> i32
         warns += u32::from(state.is_err());
         let (Ok(row) | Err(row)) = state;
         anstream::println!("    state:         {row}");
+        // Homebrew's guard, for a copy that Homebrew's `vigil` installed.
+        let brew = vigil::origin::recorded(cfg).and_then(|(_, dir)| Homebrew::of(&dir));
+        if let Some(brew) = brew {
+            if brew.has(MARKER) {
+                anstream::println!("    brew guard:    ok (brew uninstall vigil is refused)");
+            } else {
+                warns += 1;
+                anstream::println!("    brew guard:    {MARKER} is missing (run vigil setup)");
+            }
+        }
     }
 
     // providers

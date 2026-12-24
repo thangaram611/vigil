@@ -14,6 +14,7 @@ use std::ffi::OsString;
 use vigil::config::VigilConfig;
 use vigil::service::{MacosLaunchdInstaller, ServiceInstaller, StartState};
 
+use super::homebrew::{Homebrew, MARKER};
 use super::tui::Tui;
 use super::{
     LEGACY_SUDOERS_FILE, cmd_sync_install, continue_as_built, die, helper_plist_path, interactive,
@@ -238,6 +239,37 @@ pub fn run(args: Vec<OsString>) -> ! {
         }
     }
 
+    // 7. Homebrew's own guard, when this `vigil` is Homebrew's: with the marker
+    //    installed, `brew uninstall vigil` is refused. Last, so that it stands
+    //    for a setup that went through. Never fatal: the install works without.
+    if let Some(brew) = homebrew() {
+        ui.rail_space();
+        let pb = ui.step(
+            "guarding the Homebrew package",
+            "  7. guarding the Homebrew package",
+        );
+        let guarded = brew.has(MARKER)
+            || {
+                let marked = brew.mark();
+                if let Err(e) = &marked {
+                    let warning = format!(
+                        "could not install {MARKER} ({e}): brew uninstall vigil is not refused. The next vigil setup tries again"
+                    );
+                    ui.warn(&warning, &format!("     warning: {warning}"));
+                }
+                marked.is_ok()
+            };
+        if guarded {
+            let line = format!(
+                "{MARKER}: installed, so brew uninstall vigil is refused until vigil uninstall"
+            );
+            pb.detail(&line, &format!("     {line}"));
+            pb.done("Homebrew package guarded");
+        } else {
+            pb.done("Homebrew package not guarded");
+        }
+    }
+
     // Outro: rail bottom (interactive) or the verbatim plain completion lines.
     if ui.is_interactive() {
         ui.outro("vigil: setup complete");
@@ -260,6 +292,11 @@ fn dry_run_summary(cfg: &VigilConfig, verbose: bool) {
     anstream::println!("    log dir:          {}", cfg.log_dir);
     anstream::println!("    install dir:      {}", cfg.install_dir);
     anstream::println!("    installs from:    {}", installs_from());
+    if homebrew().is_some() {
+        anstream::println!(
+            "    Homebrew guard:   {MARKER} (brew install; brew uninstall vigil is refused while it is there)"
+        );
+    }
     anstream::println!("    LaunchAgent:      {}", user_plist_path().display());
     match vigil::swiftbar::plugin_dir() {
         Some(dir) => anstream::println!(
@@ -382,6 +419,12 @@ fn cmd_install_root_helper<I: ServiceInstaller>(cfg: &VigilConfig, installer: &I
 }
 
 /// Where the binaries come from, for the dry run: the directory of the running
+/// Homebrew, if the running `vigil` is in a keg of it.
+fn homebrew() -> Option<Homebrew> {
+    let vigil = super::running_vigil().ok()?;
+    Homebrew::of(&vigil::origin::beside(&vigil).ok()?)
+}
+
 /// `vigil`, or the one a checkout builds into.
 fn installs_from() -> String {
     if let Some(repo) = super::resolve_repo_root() {

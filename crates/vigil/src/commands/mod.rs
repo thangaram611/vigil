@@ -17,6 +17,7 @@
 
 pub mod conf_writer;
 pub mod doctor;
+mod homebrew;
 pub mod lock;
 pub mod log;
 pub mod menubar;
@@ -522,7 +523,10 @@ mod tests {
             let mode = std::fs::metadata(&installed).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o755, "{name}");
         }
-        assert_eq!(vigil::origin::recorded(&cfg), Some(vigil.clone()));
+        assert_eq!(
+            vigil::origin::recorded(&cfg).map(|(from, _)| from),
+            Some(vigil.clone())
+        );
         // The root helper is staged, not installed: that takes `setup`.
         assert_eq!(
             vigil::origin::of(&cfg),
@@ -531,7 +535,10 @@ mod tests {
 
         // The installed copy, run by hand, keeps the record of its package.
         sync_install(&cfg, &path("install/bin/vigil"), ui).unwrap();
-        assert_eq!(vigil::origin::recorded(&cfg), Some(vigil.clone()));
+        assert_eq!(
+            vigil::origin::recorded(&cfg).map(|(from, _)| from),
+            Some(vigil.clone())
+        );
 
         // A package without one of its helpers installs nothing at all.
         std::fs::write(package.join("vigil"), "another vigil").unwrap();
