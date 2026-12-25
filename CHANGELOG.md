@@ -6,6 +6,30 @@ The sections below 0.1.0 are history at a high level, from before Vigil had
 releases. Per-commit detail lives in `git log`; scope lives in
 [`ROADMAP.md`](./ROADMAP.md).
 
+## 0.1.4 — 2026-12-25
+
+- **One upgrade.** Upgrading took `brew upgrade vigil`, then `vigil setup`. Now
+  `vigil upgrade` does both. It runs `brew update`, and stops there if there is
+  nothing newer. If there is, it asks for the password before the build and
+  changes nothing when `sudo` refuses, and it ends by becoming the new version's
+  `vigil setup`. To reach 0.1.4 from 0.1.3 the two commands are needed one last
+  time.
+- **`vigil doctor` says `ready` when nothing is wrong.** It always counted
+  `responsiveness: unchecked` as a warning. Now it reads when the root helper
+  last answered, from the answers the daemon gets every 15 s while it holds:
+  `ok (answered 7s ago)`, or `silent`, a warning, when a request waits and the
+  last answer is more than 35 s old. With no hold on it says `unchecked`, which
+  is a note. In the JSON, `power_helper.responsiveness` takes those three
+  values, `last_answer_age_secs` is new, and the schema version is 4.
+- **The root helper runs at the daemon's priority.** At the lowest one there is
+  it left renewals of a hold untaken on a very busy Mac: four in 100 minutes,
+  two of them in a row. A third would have ended the hold.
+- **No `<defunct>` children.** Every `caffeinate` that ended stayed in the
+  process table until the daemon did. The daemon waits for them now.
+- **An upgrade is seen after `brew unlink vigil` too.** `setup` recorded
+  `/opt/homebrew/bin/vigil`, which is gone then. It records Homebrew's `opt`
+  link, which every package has.
+
 ## 0.1.3 — 2026-12-24
 
 - **One uninstall.** Removing Vigil took `vigil uninstall`, then `brew uninstall

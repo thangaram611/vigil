@@ -735,6 +735,21 @@ Measured the same day:
   Vigil said that there was a newer version and stopped at the password, which
   `VIGIL_TEST_NO_ADMIN` refused in sudo's place. Exit 1, and no build.
 
-Not yet run for real: the build, and the hand-over to the new version's
-`setup`. Both need the password. The tests play them with scripts
-(`tests/upgrade_cli.rs`).
+Run for real the next day, 2026-12-25, with the tap's formula pointed at tarballs
+of `main` as 0.1.3.1 and then 0.1.3.2:
+
+- A dev build upgraded the installed 0.1.3, and then the installed `vigil`
+  upgraded itself. Each took about 80 s and 130 s, questions included; Homebrew's
+  part of that was about 40 s.
+- Both times the process that was `vigil upgrade` became `vigil setup` under the
+  same pid, a second after Homebrew had deleted the old keg. The second time that
+  was the keg it had been started from.
+- `bin/vigil` was missing for the 40 s that Homebrew built. `opt/vigil` never
+  was.
+- Afterwards the three installed binaries and the root helper that runs were byte
+  for byte the new keg's, the record named the `opt` link, `doctor` said `state:
+  current` and `ready`, and the helper ran at priority 31, as the daemon does. It
+  had been 4.
+
+Not tried: a build that outlasts sudo's 5 minutes, and an upgrade for which
+Homebrew has to install something else first.
