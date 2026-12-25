@@ -650,25 +650,28 @@ mod tests {
     #[test]
     fn the_installed_copy_is_judged_against_where_it_came_from() {
         let cfg = vigil::config::load("/nonexistent/vigil.conf", None).unwrap();
-        let brewed = std::path::PathBuf::from("/opt/homebrew/bin/vigil");
+        let brewed = std::path::PathBuf::from("/opt/homebrew/opt/vigil/bin/vigil");
         let row = |origin: &Origin, installed| installed_copy(origin, &cfg, installed);
 
         assert_eq!(row(&Origin::Unknown, false), None, "nothing installed");
         assert_eq!(
             row(&Origin::Current(brewed.clone()), true),
-            Some(("/opt/homebrew/bin/vigil".into(), Ok("current".into())))
+            Some((
+                "/opt/homebrew/opt/vigil/bin/vigil".into(),
+                Ok("current".into())
+            ))
         );
         for (label, origin, from, why) in [
             (
                 "after an upgrade",
                 Origin::Changed(brewed.clone()),
-                "/opt/homebrew/bin/vigil",
-                "'/opt/homebrew/bin/vigil' setup",
+                "/opt/homebrew/opt/vigil/bin/vigil",
+                "'/opt/homebrew/opt/vigil/bin/vigil' setup",
             ),
             (
                 "the package removed first",
                 Origin::Gone(brewed),
-                "/opt/homebrew/bin/vigil",
+                "/opt/homebrew/opt/vigil/bin/vigil",
                 "/bin/vigil' uninstall",
             ),
             (

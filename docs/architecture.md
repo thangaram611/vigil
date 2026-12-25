@@ -547,12 +547,15 @@ that way was denied and recorded as `cdhash H"…"`. Nothing in Vigil runs the
 helper that way.
 
 `setup` and `reload` refuse a `vigil` without both helpers beside it, before
-they stop anything. They record two lines in `<install_dir>/installed-from`:
-the `vigil` they were run from, as given (`/opt/homebrew/bin/vigil`, links and
-all), and the directory it was really in (`…/Cellar/vigil/0.1.0/libexec/bin`).
-A `vigil` run by its path in the keg is recorded as Homebrew's link to it: that
-path is gone after the next upgrade, and a record that led nowhere while the
-package stood read as Homebrew building, so the upgrade was never seen.
+they stop anything. They record two lines in `<install_dir>/installed-from`: a
+path to the `vigil` they were run from, and the directory it was really in
+(`…/Cellar/vigil/0.1.0/libexec/bin`). For a keg the path is Homebrew's `opt`
+link, `/opt/homebrew/opt/vigil/bin/vigil`, whichever one was typed: every keg has
+that link, and an upgrade moves it. The path in the keg is gone after the next
+upgrade, and `/opt/homebrew/bin/vigil`, which was recorded up to 0.1.3, is only
+there while the keg is linked: after `brew unlink vigil` an upgrade was never
+seen, and **Finish the update…** would have run whatever else was put there. For
+a checkout it is the path as given.
 `origin.rs` asks where the first leads today, and whether the root helper in
 the root tree is byte for byte the one staged in `install_dir`. The menu asks
 once a second and reads the two helpers again only when one was replaced;
@@ -572,14 +575,14 @@ Two things shaped this.
   needs no grant: a process with none did both (measured 2026-12-24, macOS
   27.2). The price is that binaries replaced in place, by a rebuild in a
   checkout or `brew reinstall`, go unnoticed until the next `setup` or `reload`.
-- **A missing link is not a removal.** `brew upgrade` unlinks the old keg
-  before it builds the new one and removes it only after linking that
-  (`install/formula_installers.rb`, Homebrew 7.0); `brew reinstall` unlinks the
-  keg and moves it aside, to `0.1.0.reinstall` (`reinstall/reinstall.rb`). For
-  as long as either builds, `/opt/homebrew/bin/vigil` does not exist and
-  `Cellar/vigil` does: the menu says nothing. Only `brew uninstall` removes
-  `Cellar/vigil`, and that is what `Removed` waits for. So `brew unlink vigil`
-  says nothing either.
+- **A link that leads nowhere is not a removal.** `brew upgrade` leaves the
+  `opt` link on the old keg while it builds, and moves it once the new one is
+  there (`install/formula_installers.rb`, `keg.rb`, Homebrew 7.0). But `brew
+  reinstall` moves the keg aside, to `0.1.0.reinstall`
+  (`reinstall/reinstall.rb`): for as long as it builds the link leads nowhere,
+  and `Cellar/vigil` is there: the menu says nothing. Only `brew uninstall`
+  removes `Cellar/vigil`, and that is what `Removed` waits for. `brew unlink
+  vigil` leaves the `opt` link, and changes nothing here.
 
 A `vigil` in a checkout builds the workspace first (`cargo build --release`)
 and continues as the `vigil` just built: the binary you ran is older than the
@@ -670,8 +673,7 @@ Then, in this order:
    `vigil` is `<prefix>/opt/vigil/bin/vigil`: Homebrew keeps that link for every
    keg, and an upgrade moves it to the keg it built. `<prefix>/bin/vigil` is
    missing when the keg is not linked, and may then be an older keg's or
-   another program. `setup` records the path it was run by, so after an
-   `upgrade` the record names the `opt` link.
+   another program.
 
 What it does not do:
 

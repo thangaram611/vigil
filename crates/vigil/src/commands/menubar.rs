@@ -1099,7 +1099,7 @@ mod tests {
             engaged: false,
             ..tick()
         };
-        let brewed = Origin::Changed("/opt/homebrew/bin/vigil".into());
+        let brewed = Origin::Changed("/opt/homebrew/opt/vigil/bin/vigil".into());
         let quiet = menu_from(Some(&idle), Mode::Auto, &brewed, false);
         assert_eq!(title(&quiet), "Update | sfimage=moon.zzz");
     }

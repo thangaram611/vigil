@@ -1,9 +1,9 @@
 //! Where the installed copy came from, and whether that still stands.
 //!
 //! `vigil setup` and `reload` copy the three binaries that sit beside the
-//! `vigil` that ran them, and record that `vigil`'s path and the directory it
-//! was really in. Nothing replaces the copy afterwards: `brew upgrade` puts a
-//! new keg behind `/opt/homebrew/bin/vigil` and leaves the daemon, the lock
+//! `vigil` that ran them, and record a path to that `vigil` and the directory
+//! it was really in. Nothing replaces the copy afterwards: `brew upgrade` puts
+//! a new keg behind `/opt/homebrew/opt/vigil` and leaves the daemon, the lock
 //! helper and the root helper as they were. So the menu, `status` and `doctor`
 //! ask two things:
 //!
@@ -19,12 +19,12 @@
 //! there asks nothing (measured 2026-12-24, macOS 27.2). The price: binaries
 //! replaced in place, by a rebuild or `brew reinstall`, go unnoticed.
 //!
-//! Homebrew removes its link for as long as it builds. An upgrade keeps the
-//! old keg until the new one is linked; a reinstall moves the keg aside, to
-//! `0.1.0.reinstall`. Only `brew uninstall` leaves `Cellar/vigil` empty, and
-//! removes it. So a path that leads nowhere is a removal only when the package
-//! has no folder left: `Cellar/vigil` for a keg, the recorded directory for
-//! anything else.
+//! An upgrade keeps the old keg, and the link in `opt` to it, until the new one
+//! is built. A reinstall moves the keg aside, to `0.1.0.reinstall`, and the link
+//! leads nowhere for as long as it builds. Only `brew uninstall` leaves
+//! `Cellar/vigil` empty, and removes it. So a path that leads nowhere is a
+//! removal only when the package has no folder left: `Cellar/vigil` for a keg,
+//! the recorded directory for anything else.
 //!
 //! Read-only apart from [`record`].
 
@@ -67,31 +67,29 @@ fn record_file(cfg: &VigilConfig) -> PathBuf {
     Path::new(&cfg.install_dir).join("installed-from")
 }
 
-/// Record `vigil` as what the installed copy was made from: its path as given,
-/// links and all (`/opt/homebrew/bin/vigil` outlives the keg it points into),
-/// or that link for a path in the keg ([`lasting`]), then the directory it is
-/// in today.
+/// Homebrew's link to the `vigil` of the newest keg. Every keg has one in
+/// `opt`, linked into `bin` or not, and an upgrade moves it to the keg it built
+/// (`keg.rb`, `formula_installer.rb`, 7.0.22). `<prefix>/bin/vigil` may be
+/// missing, an older keg's, or not Vigil at all.
+pub fn opt_link(prefix: &Path) -> PathBuf {
+    prefix.join("opt/vigil/bin/vigil")
+}
+
+/// Record `vigil` as what the installed copy was made from: a path that will
+/// lead to the next version too, then the directory it is in today. For a keg
+/// that is the [`opt_link`], whichever path was run, unless it leads to another
+/// keg. For anything else it is the path as given.
 pub fn record(cfg: &VigilConfig, vigil: &Path) -> io::Result<()> {
     let dir = beside(vigil)?;
-    let vigil = lasting(vigil, &dir);
+    let vigil = rack(&dir)
+        .and_then(|rack| rack.parent()?.parent())
+        .map(opt_link)
+        .filter(|link| beside(link).is_ok_and(|leads_to| leads_to == dir))
+        .unwrap_or_else(|| vigil.to_path_buf());
     std::fs::write(
         record_file(cfg),
         format!("{}\n{}\n", vigil.display(), dir.display()),
     )
-}
-
-/// Homebrew's link, `<prefix>/bin/vigil`, for a `vigil` given by its path in
-/// the keg, if the link leads into that keg. The path in the keg is gone after
-/// the next upgrade, and a path that leads nowhere while the package stands
-/// reads as Homebrew building: the upgrade was never seen.
-fn lasting(vigil: &Path, dir: &Path) -> PathBuf {
-    let link = rack(vigil)
-        .and_then(|rack| rack.parent()?.parent())
-        .map(|prefix| prefix.join("bin/vigil"));
-    match link {
-        Some(link) if beside(&link).is_ok_and(|leads_to| leads_to == dir) => link,
-        _ => vigil.to_path_buf(),
-    }
 }
 
 /// The recorded `vigil` and the directory it was in, if there is a record.
@@ -112,8 +110,8 @@ fn judge(cfg: &VigilConfig, same_helper: impl FnOnce(&Path, &Path) -> bool) -> O
         Err(e) if e.kind() == io::ErrorKind::NotFound && !rack(&dir).unwrap_or(&dir).is_dir() => {
             return Origin::Gone(vigil);
         }
-        // No link while the package stands: Homebrew is building. Any other
-        // error says nothing about the package.
+        // It leads nowhere while the package stands: Homebrew is building. Any
+        // other error says nothing about the package.
         Err(_) => dir.clone(),
     };
     let staged = Path::new(&cfg.install_dir).join("bin/vigil-root-helper");
@@ -173,25 +171,40 @@ impl Watch {
 mod tests {
     use super::*;
 
-    /// A Mac as Homebrew leaves it: a keg per version under `Cellar/vigil`, a
-    /// link to the current one in `bin`, the installed copy and the root tree.
+    /// A Mac as Homebrew leaves it: a keg per version under `Cellar/vigil`,
+    /// links to the current one in `bin` and `opt`, the installed copy and the
+    /// root tree.
     struct Mac {
-        dir: tempfile::TempDir,
+        _dir: tempfile::TempDir,
+        root: PathBuf,
         cfg: VigilConfig,
+        /// `bin/vigil`, which `PATH` finds.
         link: PathBuf,
+        /// `opt/vigil/bin/vigil`, which the record names.
+        opt: PathBuf,
     }
 
     impl Mac {
         fn keg(&self, version: &str) -> PathBuf {
-            let keg = self.dir.path().join("Cellar/vigil").join(version);
-            let keg = keg.join("libexec/bin");
-            std::fs::create_dir_all(&keg).unwrap();
+            let keg = self.root.join("Cellar/vigil").join(version);
+            let binaries = keg.join("libexec/bin");
+            std::fs::create_dir_all(&binaries).unwrap();
             for name in ["vigil", "vigil-root-helper", "vigil-lock-helper"] {
-                std::fs::write(keg.join(name), format!("{name} {version}")).unwrap();
+                std::fs::write(binaries.join(name), format!("{name} {version}")).unwrap();
             }
-            keg
+            std::fs::create_dir_all(keg.join("bin")).unwrap();
+            let _ = std::fs::remove_file(keg.join("bin/vigil"));
+            std::os::unix::fs::symlink("../libexec/bin/vigil", keg.join("bin/vigil")).unwrap();
+            binaries
+        }
+        /// What an upgrade does with an unlinked keg: `opt` moves, `bin` does not.
+        fn opt_to(&self, keg: &Path) {
+            let opt = self.root.join("opt/vigil");
+            let _ = std::fs::remove_file(&opt);
+            std::os::unix::fs::symlink(keg.ancestors().nth(2).unwrap(), opt).unwrap();
         }
         fn link_to(&self, keg: &Path) {
+            self.opt_to(keg);
             let _ = std::fs::remove_file(&self.link);
             std::os::unix::fs::symlink(keg.join("vigil"), &self.link).unwrap();
         }
@@ -208,15 +221,22 @@ mod tests {
 
     fn mac() -> Mac {
         let dir = tempfile::tempdir().unwrap();
-        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        // The record holds real directories, and `/var` is a link.
+        let root = dir.path().canonicalize().unwrap();
+        let path = |name: &str| root.join(name).to_str().unwrap().to_string();
         let mut cfg = crate::config::load(&path("absent"), None).unwrap();
         cfg.install_dir = path("install");
         cfg.root_helper = path("root/vigil-root-helper");
-        for folder in ["install/bin", "root", "bin"] {
-            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+        for folder in ["install/bin", "root", "bin", "opt"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
         }
-        let link = dir.path().join("bin/vigil");
-        Mac { dir, cfg, link }
+        Mac {
+            _dir: dir,
+            cfg,
+            link: root.join("bin/vigil"),
+            opt: root.join("opt/vigil/bin/vigil"),
+            root,
+        }
     }
 
     #[test]
@@ -232,48 +252,64 @@ mod tests {
         let one = mac.keg("1");
         mac.link_to(&one);
         mac.setup(&one);
-        // The path as given, and the directory it really was in.
-        let real = one.canonicalize().unwrap();
-        assert_eq!(recorded(&mac.cfg), Some((mac.link.clone(), real)));
-        assert_eq!(of(&mac.cfg), Origin::Current(mac.link.clone()));
+        // Homebrew's `opt` link, and the directory it leads to.
+        assert_eq!(recorded(&mac.cfg), Some((mac.opt.clone(), one.clone())));
+        assert_eq!(of(&mac.cfg), Origin::Current(mac.opt.clone()));
 
-        // `brew upgrade` takes the link away for as long as it builds.
+        // `brew upgrade` takes the link in `bin` away for as long as it builds.
         std::fs::remove_file(&mac.link).unwrap();
-        assert_eq!(of(&mac.cfg), Origin::Current(mac.link.clone()));
+        assert_eq!(of(&mac.cfg), Origin::Current(mac.opt.clone()));
         // Then it links the new keg, and removes the old one.
         let two = mac.keg("2");
         mac.link_to(&two);
-        assert_eq!(of(&mac.cfg), Origin::Changed(mac.link.clone()));
+        assert_eq!(of(&mac.cfg), Origin::Changed(mac.opt.clone()));
         std::fs::remove_dir_all(one.ancestors().nth(2).unwrap()).unwrap();
-        assert_eq!(of(&mac.cfg), Origin::Changed(mac.link.clone()));
+        assert_eq!(of(&mac.cfg), Origin::Changed(mac.opt.clone()));
 
         mac.setup(&two);
-        assert_eq!(of(&mac.cfg), Origin::Current(mac.link.clone()));
+        assert_eq!(of(&mac.cfg), Origin::Current(mac.opt.clone()));
     }
 
     #[test]
-    fn a_setup_run_by_the_kegs_own_path_records_the_link() {
+    fn the_record_names_the_opt_link_whichever_path_setup_was_run_by() {
         let mac = mac();
         let one = mac.keg("1");
         mac.link_to(&one);
-        // By the path in the keg, which the next upgrade removes.
-        std::fs::copy(one.join("vigil-root-helper"), mac.staged()).unwrap();
-        std::fs::copy(mac.staged(), &mac.cfg.root_helper).unwrap();
-        record(&mac.cfg, &one.join("vigil")).unwrap();
-        let real = one.canonicalize().unwrap();
-        assert_eq!(recorded(&mac.cfg), Some((mac.link.clone(), real)));
-        assert_eq!(of(&mac.cfg), Origin::Current(mac.link.clone()));
+        for vigil in [&mac.link, &mac.opt, &one.join("vigil")] {
+            record(&mac.cfg, vigil).unwrap();
+            assert_eq!(recorded(&mac.cfg), Some((mac.opt.clone(), one.clone())));
+        }
 
-        // So the upgrade is seen: the new keg linked, the old one removed.
+        // An older keg's `vigil`, still there, is not where `opt` leads: the
+        // path stands as given.
         let two = mac.keg("2");
         mac.link_to(&two);
-        std::fs::remove_dir_all(one.ancestors().nth(2).unwrap()).unwrap();
-        assert_eq!(of(&mac.cfg), Origin::Changed(mac.link.clone()));
+        record(&mac.cfg, &one.join("vigil")).unwrap();
+        assert_eq!(recorded(&mac.cfg), Some((one.join("vigil"), one)));
 
-        // A link that leads elsewhere is not this keg's: the path stands as given.
-        let other = mac.keg("3");
-        record(&mac.cfg, &other.join("vigil")).unwrap();
-        assert_eq!(recorded(&mac.cfg).unwrap().0, other.join("vigil"));
+        // So does a checkout's.
+        let built = mac.root.join("vigil/target/release");
+        std::fs::create_dir_all(&built).unwrap();
+        std::fs::write(built.join("vigil"), "").unwrap();
+        record(&mac.cfg, &built.join("vigil")).unwrap();
+        assert_eq!(recorded(&mac.cfg), Some((built.join("vigil"), built)));
+    }
+
+    /// `brew unlink vigil`: no link in `bin`, or another program's `vigil`
+    /// there. Neither hides an upgrade, and the other one is never named.
+    #[test]
+    fn an_upgrade_of_an_unlinked_package_is_seen() {
+        let mac = mac();
+        let one = mac.keg("1");
+        mac.link_to(&one);
+        mac.setup(&one);
+        std::fs::remove_file(&mac.link).unwrap();
+        assert_eq!(of(&mac.cfg), Origin::Current(mac.opt.clone()));
+        std::fs::write(&mac.link, "a stranger").unwrap();
+        assert_eq!(of(&mac.cfg), Origin::Current(mac.opt.clone()));
+
+        mac.opt_to(&mac.keg("2"));
+        assert_eq!(of(&mac.cfg), Origin::Changed(mac.opt.clone()));
     }
 
     #[test]
@@ -283,11 +319,11 @@ mod tests {
         mac.link_to(&one);
         mac.setup(&one);
 
-        // `brew uninstall`: the keg and the link. A link left dangling counts.
-        std::fs::remove_dir_all(mac.dir.path().join("Cellar")).unwrap();
-        assert_eq!(of(&mac.cfg), Origin::Gone(mac.link.clone()));
-        std::fs::remove_file(&mac.link).unwrap();
-        assert_eq!(of(&mac.cfg), Origin::Gone(mac.link.clone()));
+        // `brew uninstall`: the keg and its links. A link left dangling counts.
+        std::fs::remove_dir_all(mac.root.join("Cellar")).unwrap();
+        assert_eq!(of(&mac.cfg), Origin::Gone(mac.opt.clone()));
+        std::fs::remove_file(mac.root.join("opt/vigil")).unwrap();
+        assert_eq!(of(&mac.cfg), Origin::Gone(mac.opt.clone()));
     }
 
     #[test]
@@ -297,15 +333,15 @@ mod tests {
         mac.link_to(&one);
         mac.setup(&one);
 
-        // `brew reinstall` takes the link away and moves the keg aside.
+        // `brew reinstall` takes the link in `bin` away and moves the keg aside.
         let keg = one.ancestors().nth(2).unwrap();
         std::fs::remove_file(&mac.link).unwrap();
         std::fs::rename(keg, keg.with_extension("reinstall")).unwrap();
-        assert_eq!(of(&mac.cfg), Origin::Current(mac.link.clone()));
+        assert_eq!(of(&mac.cfg), Origin::Current(mac.opt.clone()));
         // Then it builds the keg again, links it, and drops the one aside.
         mac.link_to(&mac.keg("1"));
         std::fs::remove_dir_all(keg.with_extension("reinstall")).unwrap();
-        assert_eq!(of(&mac.cfg), Origin::Current(mac.link.clone()));
+        assert_eq!(of(&mac.cfg), Origin::Current(mac.opt.clone()));
     }
 
     #[test]
@@ -317,10 +353,10 @@ mod tests {
 
         // A `reload` from a build with another helper: staged, not installed.
         std::fs::write(mac.staged(), "vigil-root-helper 1b").unwrap();
-        assert_eq!(of(&mac.cfg), Origin::Changed(mac.link.clone()));
+        assert_eq!(of(&mac.cfg), Origin::Changed(mac.opt.clone()));
         // None installed at all is no match either.
         std::fs::remove_file(&mac.cfg.root_helper).unwrap();
-        assert_eq!(of(&mac.cfg), Origin::Changed(mac.link.clone()));
+        assert_eq!(of(&mac.cfg), Origin::Changed(mac.opt.clone()));
     }
 
     #[test]
@@ -335,7 +371,7 @@ mod tests {
             let none = std::fs::Permissions::from_mode(0o000);
             std::fs::set_permissions(one.join(name), none).unwrap();
         }
-        assert_eq!(of(&mac.cfg), Origin::Current(mac.link.clone()));
+        assert_eq!(of(&mac.cfg), Origin::Current(mac.opt.clone()));
     }
 
     #[test]
@@ -347,12 +383,12 @@ mod tests {
         let mut watch = Watch::default();
         assert_eq!(watch.origin(&mac.cfg), Origin::Unknown);
         mac.setup(&one);
-        assert_eq!(watch.origin(&mac.cfg), Origin::Current(mac.link.clone()));
+        assert_eq!(watch.origin(&mac.cfg), Origin::Current(mac.opt.clone()));
 
         // Not read again while both stand: an answer planted here comes back.
         let (stamps, _) = watch.seen.unwrap();
         watch.seen = Some((stamps, false));
-        assert_eq!(watch.origin(&mac.cfg), Origin::Changed(mac.link.clone()));
+        assert_eq!(watch.origin(&mac.cfg), Origin::Changed(mac.opt.clone()));
         watch.seen = Some((stamps, true));
 
         // Replaced as `setup` does it, by a rename. Same length: the contents tell.
@@ -361,15 +397,15 @@ mod tests {
             std::fs::rename(path.with_extension("new"), path).unwrap();
         };
         replace(&mac.staged(), "vigil-root-helper 2");
-        assert_eq!(watch.origin(&mac.cfg), Origin::Changed(mac.link.clone()));
+        assert_eq!(watch.origin(&mac.cfg), Origin::Changed(mac.opt.clone()));
         replace(Path::new(&mac.cfg.root_helper), "vigil-root-helper 2");
-        assert_eq!(watch.origin(&mac.cfg), Origin::Current(mac.link.clone()));
+        assert_eq!(watch.origin(&mac.cfg), Origin::Current(mac.opt.clone()));
 
         // One that could not be read is read again once it can be.
         let mode = |mode| std::fs::Permissions::from_mode(mode);
         std::fs::set_permissions(&mac.cfg.root_helper, mode(0o000)).unwrap();
-        assert_eq!(watch.origin(&mac.cfg), Origin::Changed(mac.link.clone()));
+        assert_eq!(watch.origin(&mac.cfg), Origin::Changed(mac.opt.clone()));
         std::fs::set_permissions(&mac.cfg.root_helper, mode(0o755)).unwrap();
-        assert_eq!(watch.origin(&mac.cfg), Origin::Current(mac.link.clone()));
+        assert_eq!(watch.origin(&mac.cfg), Origin::Current(mac.opt.clone()));
     }
 }
