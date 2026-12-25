@@ -51,3 +51,18 @@ subshell and adds no per-iteration work).
 with GNU coreutils). A test that relies on them either fails to run or, worse,
 falls back to an unbounded child. The POSIX `sleep N; kill -9 $$` watchdog needs
 nothing beyond `/bin/sh`.
+
+## One suite at a time on a managed Mac
+
+On this Mac an application-control extension (`com.manageengine.appctrl`)
+answers for every process that starts, one after the other, on a single core.
+Alone, `/bin/sh -c` starts in 0.07 s and a new script in 0.3 s. While two of the
+suites that start many processes ran side by side it was at 99 % of a core, and
+one `/bin/sh -c` waited 20 s (measured 2026-12-25). The load average shows none
+of it: it stood at 4.
+
+So `unavailable_platform_shell_marker_cannot_justify_exact_waiting` can miss its
+15 s readiness deadline when another suite, of Vigil or of another project, runs
+at the same time. It passed 18 times in 18 alone. Run it again alone before you
+look for a defect. Running the suites in parallel gains little here for the same
+reason.
