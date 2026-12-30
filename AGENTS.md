@@ -14,6 +14,8 @@ cargo test
 cargo test --features helper-test-seam --test helper_adversarial   # only when touching the root-helper boundary
 ```
 
+`target/` stays under 4 GB. Cargo never prunes it: each dependency bump, toolchain update and version change leaves a full set behind, and it once held 20 GB. Before a build, `du -sh target`; over 4 GB, `cargo clean` first. A fresh suite is about 1 GB and a cold run takes about a minute.
+
 This Mac runs the Homebrew release: `vigil` on `PATH` is Homebrew's, and launchd runs the copy `vigil setup` made in `~/Library/Application Support/vigil/bin/`. To try a change on the running Mac, run the dev build by its path: `./target/release/vigil reload` (it builds first), then `./target/release/vigil doctor`. `reload` also restarts the menu-bar stream. It cannot install the root helper, and a dev build's is never the release's byte for byte: the menu says `Update` until the user has run `./target/release/vigil setup`, which asks for a password. `vigil setup` puts the release back.
 
 ## Invariants
