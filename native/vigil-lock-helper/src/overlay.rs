@@ -198,9 +198,7 @@ mod macos {
             field.setDrawsBackground(false);
             field.setEditable(false);
             field.setBordered(false);
-            // NSTextAlignmentCenter == 2; objc2-app-kit only names Left/Right
-            // /Justified/Natural, so build the center variant directly.
-            field.setAlignment(NSTextAlignment(2));
+            field.setAlignment(NSTextAlignment::Center);
             let white = NSColor::whiteColor();
             field.setTextColor(Some(&white));
             let font = NSFont::systemFontOfSize(font_size);
