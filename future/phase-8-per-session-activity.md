@@ -496,7 +496,7 @@ code was added by the research task. Do not change native lock chord rules.
    cargo build
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test
-   cargo test --features helper-test-seam # if helper boundary is touched
+   cargo test --features helper-test-seam --test helper_adversarial # if helper boundary is touched
    ```
 
    No CPU-burning test unless it follows `docs/testing.md`, with self-deadline,
