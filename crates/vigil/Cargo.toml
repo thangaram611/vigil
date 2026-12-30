@@ -20,11 +20,12 @@ path = "src/bin/vigil-root-helper.rs"
 
 [features]
 # OFF-by-default test seam for the SUBPROCESS adversarial integration test
-# (`cargo test --features helper-test-seam`). It compiles in the non-root bypass
-# and the pmset/SleepDisabled fakes so the real binary can be exercised in a
-# tempdir without root or touching live power state. The SHIPPED binary (no
-# feature) has NONE of this — the red-team test proves VIGIL_ROOT_HELPER_TESTING=1
-# in the env cannot flip it. cfg(test) covers the in-crate lib unit tests.
+# (`cargo test --features helper-test-seam --test helper_adversarial`). It
+# compiles in the non-root bypass and the pmset/SleepDisabled fakes so the real
+# binary can be exercised in a tempdir without root or touching live power
+# state. The SHIPPED binary (no feature) has NONE of this — the red-team test
+# proves VIGIL_ROOT_HELPER_TESTING=1 in the env cannot flip it. cfg(test) covers
+# the in-crate lib unit tests.
 helper-test-seam = []
 
 [dependencies]

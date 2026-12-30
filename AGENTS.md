@@ -11,7 +11,7 @@ cargo fmt --check
 cargo build
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test
-cargo test --features helper-test-seam   # only when touching the root-helper boundary
+cargo test --features helper-test-seam --test helper_adversarial   # only when touching the root-helper boundary
 ```
 
 This Mac runs the Homebrew release: `vigil` on `PATH` is Homebrew's, and launchd runs the copy `vigil setup` made in `~/Library/Application Support/vigil/bin/`. To try a change on the running Mac, run the dev build by its path: `./target/release/vigil reload` (it builds first), then `./target/release/vigil doctor`. `reload` also restarts the menu-bar stream. It cannot install the root helper, and a dev build's is never the release's byte for byte: the menu says `Update` until the user has run `./target/release/vigil setup`, which asks for a password. `vigil setup` puts the release back.

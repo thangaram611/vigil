@@ -428,7 +428,7 @@ cargo test
 Use the helper test seam only when explicitly testing the helper subprocess boundary:
 
 ```bash
-cargo test --features helper-test-seam
+cargo test --features helper-test-seam --test helper_adversarial
 ```
 
 A test that spawns a CPU-burning or long-lived child must make it end by itself, and kill it when the test ends. Do not hand-roll unbounded `while :; do :; done` children. See [`docs/testing.md`](./docs/testing.md).

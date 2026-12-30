@@ -1,6 +1,6 @@
 //! Subprocess-driven §3.3 adversarial integration test for vigil-root-helper.
 //!
-//! Run with: `cargo test --features helper-test-seam`.
+//! Run with: `cargo test --features helper-test-seam --test helper_adversarial`.
 //!
 //! This spawns the REAL `vigil-root-helper` binary (built WITH the
 //! `helper-test-seam` feature, so the non-root bypass + the file-backed
